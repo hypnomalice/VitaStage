@@ -11,8 +11,9 @@ half4 main(
     uniform half4 u_shd_cfg    /* x=shadow_strength (0 if off), y=bias */
 ) : COLOR {
     half4 c = tex2D<half4>(u_tex0, v_uv) * v_col * u_tint;
-    float sdepth = tex2D<float>(u_shadow, v_shd.xy);
-    half in_shd = (v_shd.z - (float)u_shd_cfg.y > sdepth) ? 1.0h : 0.0h;
+    float sdepth = tex2D(u_shadow, v_shd.xy).r;
+    half in_bounds = (v_shd.x > 0.01f && v_shd.x < 0.99f && v_shd.y > 0.01f && v_shd.y < 0.99f) ? 1.0h : 0.0h;
+    half in_shd = ((v_shd.z - (float)u_shd_cfg.y) > sdepth) ? in_bounds : 0.0h;
     half sfactor = 1.0h - in_shd * u_shd_cfg.x;
     c.rgb *= sfactor;
     c.rgb = lerp(c.rgb, u_fog_col.rgb, (half)v_shd.w);

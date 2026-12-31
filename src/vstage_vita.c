@@ -100,8 +100,6 @@ typedef struct {
     /* Offscreen TBDR targets (created when enable_post_targets == true) */
     VgxmTarget *shadow_target;  /* 512x512 depth-only sampleable */
     VgxmTarget *scene_target;   /* WxH color + sampleable depth */
-    VgxmTarget *half_target;    /* W/2 x H/2 for 2D downscale */
-    VgxmTarget *quarter_target; /* W/4 x H/4 for bloom/DoF */
     VgxmTarget *bloom_a;        /* W/4 x H/4 */
     VgxmTarget *bloom_b;        /* W/4 x H/4 */
     VgxmTarget *dof_a;          /* W/4 x H/4 */
@@ -232,7 +230,7 @@ static VgxmPipeline *ensure_pipeline_main_thread(VstageVertexLayout layout,
     pd.depth_write     = true;
     pd.depth_func      = VGXM_DEPTH_LESS;
     pd.cull            = VGXM_CULL_NONE;
-    pd.output_format   = SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4;
+    pd.output_format   = SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4;
     fill_vertex_layout(&pd, layout, false);
 
     g_vita.pipes[vi][fi][bi] = vgxm_pipeline_create(&pd);
@@ -256,7 +254,7 @@ static VgxmPipeline *ensure_shadow_pipeline(VstageVertexLayout layout) {
     pd.cull                = VGXM_CULL_CW;
     pd.depth_bias_factor   = 2;
     pd.depth_bias_units    = 4;
-    pd.output_format       = SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4;
+    pd.output_format       = SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4;
     fill_vertex_layout(&pd, layout, true);
 
     g_vita.shadow_pipe[li] = vgxm_pipeline_create(&pd);
@@ -272,7 +270,7 @@ static VgxmPipeline *create_fs_pipeline(VgxmShader *frag) {
     pd.depth_test      = false;
     pd.depth_write     = false;
     pd.cull            = VGXM_CULL_NONE;
-    pd.output_format   = SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4;
+    pd.output_format   = SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4;
     pd.stream_count    = 1u;
     pd.streams[0].stride       = (uint16_t)sizeof(FsQuadVert);
     pd.streams[0].index_source = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
@@ -283,10 +281,12 @@ static VgxmPipeline *create_fs_pipeline(VgxmShader *frag) {
 }
 
 static VgxmTexture *make_solid_tex(uint32_t abgr) {
+    uint32_t pixels[64];
+    for (uint32_t i = 0u; i < 64u; ++i) pixels[i] = abgr;
     VgxmTextureDesc td;
     memset(&td, 0, sizeof(td));
-    td.width        = 1u;
-    td.height       = 1u;
+    td.width        = 8u;
+    td.height       = 8u;
     td.mip_levels   = 1u;
     td.format       = VGXM_TEX_RGBA8;
     td.domain       = VGXM_MEM_CDRAM;
@@ -295,15 +295,13 @@ static VgxmTexture *make_solid_tex(uint32_t abgr) {
     td.mag_filter   = VGXM_FILTER_NEAREST;
     td.wrap_u       = VGXM_WRAP_CLAMP;
     td.wrap_v       = VGXM_WRAP_CLAMP;
-    td.initial_data = &abgr;
+    td.initial_data = pixels;
     return vgxm_texture_create(&td);
 }
 
 static bool init_post_targets(uint32_t w, uint32_t h) {
-    uint32_t hw = (w / 2u) & ~1u; if (hw < 64u) hw = 64u;
-    uint32_t hh = (h / 2u) & ~1u; if (hh < 64u) hh = 64u;
-    uint32_t qw = (hw / 2u) & ~1u; if (qw < 32u) qw = 32u;
-    uint32_t qh = (hh / 2u) & ~1u; if (qh < 32u) qh = 32u;
+    uint32_t qw = (w / 4u) & ~1u; if (qw < 32u) qw = 32u;
+    uint32_t qh = (h / 4u) & ~1u; if (qh < 32u) qh = 32u;
 
     VgxmTargetDesc sd;
     vgxm_target_desc_defaults(&sd, 512u, 512u);
@@ -317,27 +315,21 @@ static bool init_post_targets(uint32_t w, uint32_t h) {
     vgxm_target_desc_defaults(&sc, w, h);
     sc.with_depth       = true;
     sc.depth_sampleable = true;
-    sc.swizzled         = false; /* Linear so vgxm_transfer_downscale() works at 0 3D cost */
+    sc.swizzled         = false;
     sc.scenes_per_frame = 2u;
     g_vita.scene_target = vgxm_target_create(&sc);
-
-    VgxmTargetDesc ht;
-    vgxm_target_desc_defaults(&ht, hw, hh);
-    ht.with_depth = false; ht.swizzled = false; ht.scenes_per_frame = 2u;
-    g_vita.half_target = vgxm_target_create(&ht);
 
     VgxmTargetDesc qt;
     vgxm_target_desc_defaults(&qt, qw, qh);
     qt.with_depth = false; qt.swizzled = false; qt.scenes_per_frame = 2u;
-    g_vita.quarter_target = vgxm_target_create(&qt);
     g_vita.bloom_a        = vgxm_target_create(&qt);
     g_vita.bloom_b        = vgxm_target_create(&qt);
     g_vita.dof_a          = vgxm_target_create(&qt);
     g_vita.dof_b          = vgxm_target_create(&qt);
     g_vita.ao_target      = vgxm_target_create(&qt);
 
-    return g_vita.shadow_target && g_vita.scene_target && g_vita.half_target &&
-           g_vita.quarter_target && g_vita.bloom_a && g_vita.bloom_b &&
+    return g_vita.shadow_target && g_vita.scene_target &&
+           g_vita.bloom_a && g_vita.bloom_b &&
            g_vita.dof_a && g_vita.dof_b && g_vita.ao_target;
 }
 
@@ -475,8 +467,6 @@ void vstage_backend_shutdown(void) {
 
     if (g_vita.shadow_target)  vgxm_target_destroy(g_vita.shadow_target);
     if (g_vita.scene_target)   vgxm_target_destroy(g_vita.scene_target);
-    if (g_vita.half_target)    vgxm_target_destroy(g_vita.half_target);
-    if (g_vita.quarter_target) vgxm_target_destroy(g_vita.quarter_target);
     if (g_vita.bloom_a)        vgxm_target_destroy(g_vita.bloom_a);
     if (g_vita.bloom_b)        vgxm_target_destroy(g_vita.bloom_b);
     if (g_vita.dof_a)          vgxm_target_destroy(g_vita.dof_a);
@@ -1039,21 +1029,11 @@ static void run_fs_blur(VgxmTarget *src, VgxmTarget *tmp, VgxmTarget *dst) {
 
 static void execute_post_chain(const VstagePostParams *pp) {
     uint32_t qw = 0u, qh = 0u;
-    vgxm_target_size(g_vita.quarter_target, &qw, &qh);
+    vgxm_target_size(g_vita.bloom_a, &qw, &qh);
     VgxmClear no_clear;
     memset(&no_clear, 0, sizeof(no_clear));
 
-    /* Hardware 2D blitter downscale: 960x544 -> 480x272 -> 240x136 (zero 3D scene slots!) */
-    if (pp->bloom_enabled || pp->dof_enabled) {
-        uint32_t sw = 0u, sh = 0u, hw = 0u, hh = 0u;
-        vgxm_target_size(g_vita.scene_target, &sw, &sh);
-        vgxm_target_size(g_vita.half_target,  &hw, &hh);
-        (void)vgxm_transfer_downscale(vgxm_target_texture(g_vita.scene_target), 0u, 0u, sw, sh,
-                                      (VgxmTexture *)vgxm_target_texture(g_vita.half_target), 0u, 0u, false);
-        (void)vgxm_transfer_downscale(vgxm_target_texture(g_vita.half_target), 0u, 0u, hw, hh,
-                                      (VgxmTexture *)vgxm_target_texture(g_vita.quarter_target), 0u, 0u, true);
-    }
-
+    const VgxmTexture *scene_tex = vgxm_target_texture(g_vita.scene_target);
     const VgxmTexture *bloom_tex = g_vita.black_tex;
     if (pp->bloom_enabled) {
         if (vgxm_begin_pass(g_vita.bloom_a, &no_clear) == VGXM_OK) {
@@ -1061,7 +1041,7 @@ static void execute_post_chain(const VstagePostParams *pp) {
             vgxm_set_scissor(0u, 0u, qw, qh);
             vgxm_bind_pipeline(g_vita.pipe_bloom_ext);
             vgxm_bind_vertex_stream(0u, vgxm_buffer_ptr(g_vita.fs_quad_vb));
-            vgxm_bind_texture(0u, vgxm_target_texture(g_vita.quarter_target));
+            vgxm_bind_texture(0u, scene_tex);
             void *fub = vgxm_reserve_fragment_uniforms();
             if (fub) {
                 float bp[4] = { pp->bloom_threshold, pp->bloom_intensity, 0.0f, 0.0f };
@@ -1074,9 +1054,9 @@ static void execute_post_chain(const VstagePostParams *pp) {
         bloom_tex = vgxm_target_texture(g_vita.bloom_a);
     }
 
-    const VgxmTexture *dof_tex = vgxm_target_texture(g_vita.scene_target);
+    const VgxmTexture *dof_tex = scene_tex;
     if (pp->dof_enabled) {
-        run_fs_blur(g_vita.quarter_target, g_vita.dof_a, g_vita.dof_b);
+        run_fs_blur(g_vita.scene_target, g_vita.dof_a, g_vita.dof_b);
         dof_tex = vgxm_target_texture(g_vita.dof_b);
     }
 

@@ -13,7 +13,7 @@ half4 main(
 ) : COLOR {
     half3 base = tex2D<half4>(u_scene, v_uv).rgb;
     half3 blur = tex2D<half4>(u_dof, v_uv).rgb;
-    float d    = tex2D<float>(u_depth, v_uv);
+    float d    = tex2D(u_depth, v_uv).r;
 
     half coc = saturate(abs((half)d - u_post_a.z) * u_post_a.w) * u_post_b.x;
     half3 col = lerp(base, blur, coc);
