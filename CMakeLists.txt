@@ -19,7 +19,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(VITASTAGE_CORE_SOURCES
     src/vstage_math.c
     src/vstage_cadence.c
+    src/vstage_post.c
+    src/vstage_mesh.c
     src/vstage_record.c
+    src/vstage_audit.c
 )
 
 if(VITA)
@@ -124,6 +127,8 @@ install(FILES
 if(VITASTAGE_BUILD_EXAMPLES)
     add_subdirectory(examples/01_triangle)
     add_subdirectory(examples/02_cube)
+    add_subdirectory(examples/03_materials)
+    add_subdirectory(examples/04_effects)
 endif()
 
 if(VITASTAGE_BUILD_TESTS AND NOT VITA)
@@ -135,4 +140,8 @@ if(VITASTAGE_BUILD_TESTS AND NOT VITA)
     add_executable(test_vitastage_cpp tests/test_vitastage_cpp.cpp)
     target_link_libraries(test_vitastage_cpp PRIVATE VitaStage)
     add_test(NAME test_vitastage_cpp COMMAND test_vitastage_cpp)
+
+    add_executable(test_vitastage_phase23 tests/test_vitastage_phase23.c)
+    target_link_libraries(test_vitastage_phase23 PRIVATE VitaStage)
+    add_test(NAME test_vitastage_phase23 COMMAND test_vitastage_phase23)
 endif()

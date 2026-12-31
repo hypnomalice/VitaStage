@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: MIT */
+/* Zero-discard FP16 dual-scroll caustics water fragment shader (zero DepTex) */
+half4 main(
+    float2 v_uv0 : TEXCOORD0,
+    float2 v_uv1 : TEXCOORD1,
+    half4  v_col : TEXCOORD2,
+    float4 v_shd : TEXCOORD3,
+    uniform sampler2D u_tex0 : TEXUNIT0,
+    uniform half4 u_tint,
+    uniform half4 u_fog_col
+) : COLOR {
+    half4 t0 = tex2D<half4>(u_tex0, v_uv0);
+    half4 t1 = tex2D<half4>(u_tex0, v_uv1);
+    half caustic = saturate((t0.r + t1.r) * 0.65h);
+    half3 col = v_col.rgb * u_tint.rgb * (0.75h + caustic * 0.55h);
+    col = lerp(col, u_fog_col.rgb, (half)v_shd.w);
+    return half4(col, v_col.a * u_tint.a);
+}

@@ -1,0 +1,34 @@
+/* SPDX-License-Identifier: MIT */
+/* Single-pass TBDR composite: scene + bloom + depth AO + DoF + mist + exposure/tonemap */
+half4 main(
+    float2 v_uv : TEXCOORD0,
+    uniform sampler2D u_scene : TEXUNIT0,
+    uniform sampler2D u_bloom : TEXUNIT1,
+    uniform sampler2D u_ao    : TEXUNIT2,
+    uniform sampler2D u_dof   : TEXUNIT3,
+    uniform sampler2D u_depth : TEXUNIT4,
+    uniform half4 u_post_a, /* x=exposure, y=tonemap_flag, z=dof_focus, w=dof_inv_range */
+    uniform half4 u_post_b, /* x=dof_strength, y=mist_density, z=mist_height_bias, w=ao_enable */
+    uniform half4 u_mist_col
+) : COLOR {
+    half3 base = tex2D<half4>(u_scene, v_uv).rgb;
+    half3 blur = tex2D<half4>(u_dof, v_uv).rgb;
+    float d    = tex2D<float>(u_depth, v_uv);
+
+    half coc = saturate(abs((half)d - u_post_a.z) * u_post_a.w) * u_post_b.x;
+    half3 col = lerp(base, blur, coc);
+
+    half ao = lerp(1.0h, tex2D<half4>(u_ao, v_uv).r, u_post_b.w);
+    col *= ao;
+
+    col += tex2D<half4>(u_bloom, v_uv).rgb;
+
+    half mist_y = saturate(((half)v_uv.y - u_post_b.z) / max(1.0h - u_post_b.z, 0.05h));
+    half mist_w = mist_y * mist_y * u_post_b.y * saturate((half)d * 1.15h);
+    col = lerp(col, u_mist_col.rgb, mist_w);
+
+    col *= u_post_a.x;
+    half3 tm = col / (1.0h + col);
+    col = lerp(col, tm, u_post_a.y);
+    return half4(col, 1.0h);
+}

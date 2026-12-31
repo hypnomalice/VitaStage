@@ -1,0 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Depth-only shadow pass fragment shader (color_write_disable = true) */
+half4 main() : COLOR {
+    return half4(1.0h, 1.0h, 1.0h, 1.0h);
+}

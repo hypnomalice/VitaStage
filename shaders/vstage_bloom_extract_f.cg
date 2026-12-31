@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: MIT */
+/* Quarter-res bloom bright-pass extraction (FP16 parallel) */
+half4 main(
+    float2 v_uv : TEXCOORD0,
+    uniform sampler2D u_scene : TEXUNIT0,
+    uniform half4 u_params /* x=threshold, y=intensity */
+) : COLOR {
+    half3 c = tex2D<half4>(u_scene, v_uv).rgb;
+    half lum = dot(c, half3(0.299h, 0.587h, 0.114h));
+    half w = max(lum - u_params.x, 0.0h) / max(lum, 0.001h);
+    return half4(c * w * u_params.y, 1.0h);
+}

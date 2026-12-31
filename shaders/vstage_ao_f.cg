@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: MIT */
+/* Quarter-res 4-tap depth-buffer ambient occlusion (FP16 parallel) */
+half4 main(
+    float2 v_uv : TEXCOORD0,
+    uniform sampler2D u_depth : TEXUNIT0,
+    uniform float4 u_ao_cfg /* xy=uv radius, z=bias, w=strength */
+) : COLOR {
+    float dc = tex2D<float>(u_depth, v_uv);
+    float d0 = tex2D<float>(u_depth, v_uv + float2( u_ao_cfg.x,  0.0f));
+    float d1 = tex2D<float>(u_depth, v_uv + float2(-u_ao_cfg.x,  0.0f));
+    float d2 = tex2D<float>(u_depth, v_uv + float2( 0.0f,  u_ao_cfg.y));
+    float d3 = tex2D<float>(u_depth, v_uv + float2( 0.0f, -u_ao_cfg.y));
+
+    half occ = 0.0h;
+    occ += (half)saturate((dc - d0 - u_ao_cfg.z) * 45.0f);
+    occ += (half)saturate((dc - d1 - u_ao_cfg.z) * 45.0f);
+    occ += (half)saturate((dc - d2 - u_ao_cfg.z) * 45.0f);
+    occ += (half)saturate((dc - d3 - u_ao_cfg.z) * 45.0f);
+    half ao = saturate(1.0h - occ * 0.25h * (half)u_ao_cfg.w);
+    return half4(ao, ao, ao, 1.0h);
+}

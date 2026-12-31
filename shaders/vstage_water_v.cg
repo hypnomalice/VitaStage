@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: MIT */
+/* Branchless parallel SGX543 dual-scroll water vertex shader (zero DepTex on fragment) */
+void main(
+    float3 a_pos,
+    float3 a_nrm,
+    float2 a_uv,
+    float4 a_col,
+    uniform float4 u_mvp[4],
+    uniform float4 u_eye_obj,
+    uniform float4 u_water_cfg, /* xy=scroll_offset0, zw=scroll_offset1 */
+    uniform float4 u_mat_cfg,   /* x=rim_strength, y=unused, z=fog_start, w=fog_inv_span */
+    out float4 o_pos : POSITION,
+    out float2 o_uv0 : TEXCOORD0,
+    out float2 o_uv1 : TEXCOORD1,
+    out half4  o_col : TEXCOORD2,
+    out float4 o_shd : TEXCOORD3
+) {
+    float4 p = float4(a_pos, 1.0f);
+    o_pos = float4(dot(u_mvp[0], p), dot(u_mvp[1], p), dot(u_mvp[2], p), dot(u_mvp[3], p));
+    o_uv0 = a_uv + u_water_cfg.xy;
+    o_uv1 = a_uv * 1.35f + u_water_cfg.zw;
+
+    float3 n = a_nrm * rsqrt(dot(a_nrm, a_nrm) + 1e-8f);
+    float3 vdir = u_eye_obj.xyz - a_pos;
+    vdir *= rsqrt(dot(vdir, vdir) + 1e-8f);
+    float fres = 1.0f - max(dot(n, vdir), 0.0f);
+    float alpha = saturate(a_col.a * (0.62f + fres * fres * u_mat_cfg.x));
+
+    o_col = (half4)float4(a_col.rgb, alpha);
+    float fog = saturate((o_pos.w - u_mat_cfg.z) * u_mat_cfg.w);
+    o_shd = float4(0.0f, 0.0f, 0.0f, fog);
+}

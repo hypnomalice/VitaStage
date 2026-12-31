@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: MIT */
+/* Zero-discard FP16 textured surface with directional shadow compare & distance fog */
+half4 main(
+    float2 v_uv  : TEXCOORD0,
+    half4  v_col : TEXCOORD1,
+    float4 v_shd : TEXCOORD2, /* xyz=shadow uv/depth, w=fog factor */
+    uniform sampler2D u_tex0   : TEXUNIT0,
+    uniform sampler2D u_shadow : TEXUNIT1,
+    uniform half4 u_tint,
+    uniform half4 u_fog_col,   /* rgb=fog color, w=unused */
+    uniform half4 u_shd_cfg    /* x=shadow_strength (0 if off), y=bias */
+) : COLOR {
+    half4 c = tex2D<half4>(u_tex0, v_uv) * v_col * u_tint;
+    float sdepth = tex2D<float>(u_shadow, v_shd.xy);
+    half in_shd = (v_shd.z - (float)u_shd_cfg.y > sdepth) ? 1.0h : 0.0h;
+    half sfactor = 1.0h - in_shd * u_shd_cfg.x;
+    c.rgb *= sfactor;
+    c.rgb = lerp(c.rgb, u_fog_col.rgb, (half)v_shd.w);
+    return c;
+}

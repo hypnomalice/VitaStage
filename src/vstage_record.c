@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "vstage_internal.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -42,32 +43,45 @@ static VstageEntry *slot_push_entry(VstageStepSlot *slot, VstageEntryType type) 
     return e;
 }
 
+const VstageStepSlot *vstage_get_last_completed_slot(void) {
+    if (!g_vstage.initialized || g_vstage.last_completed_slot < 0) return NULL;
+    return &g_vstage.slots[g_vstage.last_completed_slot];
+}
+
 void vstage_config_defaults(VstageConfig *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
-    cfg->width            = VSTAGE_DEFAULT_WIDTH;
-    cfg->height           = VSTAGE_DEFAULT_HEIGHT;
-    cfg->step_arena_bytes = 1024u * 1024u;
-    cfg->cadence          = VSTAGE_CADENCE_60_NATIVE;
-    cfg->enable_worker    = true;
-    cfg->init_vitagxm     = true;
-    cfg->init_vitacore    = true;
-    cfg->vsync            = true;
+    cfg->width               = VSTAGE_DEFAULT_WIDTH;
+    cfg->height              = VSTAGE_DEFAULT_HEIGHT;
+    cfg->step_arena_bytes    = 1024u * 1024u;
+    cfg->cadence             = VSTAGE_CADENCE_60_NATIVE;
+    cfg->enable_worker       = true;
+    cfg->enable_post_targets = true;
+    cfg->init_vitagxm        = true;
+    cfg->init_vitacore       = true;
+    cfg->vsync               = true;
 }
 
 void vstage_material_defaults(VstageMaterial *mat) {
     if (!mat) return;
     memset(mat, 0, sizeof(*mat));
-    mat->shader    = VSTAGE_SHADER_UNLIT_COLOR;
-    mat->blend     = VSTAGE_BLEND_OPAQUE;
-    mat->depth     = VSTAGE_DEPTH_LESS_WRITE;
-    mat->cull      = VSTAGE_CULL_BACK;
-    mat->alpha_ref = 128u;
-    mat->tint[0]   = 1.0f;
-    mat->tint[1]   = 1.0f;
-    mat->tint[2]   = 1.0f;
-    mat->tint[3]   = 1.0f;
-    mat->tex0      = NULL;
+    mat->shader        = VSTAGE_SHADER_UNLIT_COLOR;
+    mat->blend         = VSTAGE_BLEND_OPAQUE;
+    mat->depth         = VSTAGE_DEPTH_LESS_WRITE;
+    mat->cull          = VSTAGE_CULL_BACK;
+    mat->alpha_ref     = 128u;
+    mat->flags         = 0u;
+    mat->tint[0]       = 1.0f;
+    mat->tint[1]       = 1.0f;
+    mat->tint[2]       = 1.0f;
+    mat->tint[3]       = 1.0f;
+    mat->tex0          = NULL;
+    mat->toon_steps    = 3.0f;
+    mat->spec_power    = 24.0f;
+    mat->spec_strength = 0.75f;
+    mat->rim_strength  = 0.35f;
+    mat->scroll_u      = 0.04f;
+    mat->scroll_v      = 0.02f;
 }
 
 VstageResult vstage_init(const VstageConfig *cfg) {
@@ -143,6 +157,12 @@ VstageTexture *vstage_texture_create_rgba8(uint32_t width, uint32_t height,
     return vstage_backend_tex_create_rgba8(width, height, rgba8_pixels, filter, wrap);
 }
 
+VstageTexture *vstage_texture_load_vgxt(const char *vgxt_path, const char *entry_name,
+                                        VstageFilter filter, VstageWrap wrap) {
+    if (!g_vstage.initialized || !vgxt_path || !entry_name) return NULL;
+    return vstage_backend_tex_load_vgxt(vgxt_path, entry_name, filter, wrap);
+}
+
 void vstage_texture_destroy(VstageTexture *tex) {
     if (!g_vstage.initialized || !tex) return;
     vstage_backend_tex_destroy(tex);
@@ -189,15 +209,22 @@ void vstage_clear(uint32_t rgba8, float depth, uint8_t stencil) {
     e->u.clear.stencil = stencil;
 }
 
+void vstage_time(float seconds) {
+    if (!g_vstage.initialized || !g_vstage.recording) return;
+    VstageEntry *e = slot_push_entry(&g_vstage.slots[g_vstage.write_slot], VSTAGE_ENT_TIME);
+    if (!e) return;
+    e->u.time.seconds = seconds;
+}
+
 void vstage_camera(const VstageMat44 *proj,
                    const VstageMat34 *view_now,
                    const VstageMat34 *view_before) {
     if (!g_vstage.initialized || !g_vstage.recording || !proj) return;
     VstageEntry *e = slot_push_entry(&g_vstage.slots[g_vstage.write_slot], VSTAGE_ENT_CAMERA);
     if (!e) return;
-    e->u.camera.proj       = *proj;
-    e->u.camera.view_now   = view_now ? *view_now : vstage_mat34_identity();
-    e->u.camera.has_before = (view_before != NULL);
+    e->u.camera.proj        = *proj;
+    e->u.camera.view_now    = view_now ? *view_now : vstage_mat34_identity();
+    e->u.camera.has_before  = (view_before != NULL);
     e->u.camera.view_before = view_before ? *view_before : e->u.camera.view_now;
 }
 
@@ -211,6 +238,39 @@ void vstage_light(const VstageLight *light) {
     VstageEntry *e = slot_push_entry(&g_vstage.slots[g_vstage.write_slot], VSTAGE_ENT_LIGHT);
     if (!e) return;
     e->u.light.light = *light;
+}
+
+void vstage_fog(const VstageFog *fog) {
+    if (!g_vstage.initialized || !g_vstage.recording) return;
+    VstageEntry *e = slot_push_entry(&g_vstage.slots[g_vstage.write_slot], VSTAGE_ENT_FOG);
+    if (!e) return;
+    if (fog) {
+        e->u.fog.fog = *fog;
+    } else {
+        vstage_fog_defaults(&e->u.fog.fog);
+    }
+}
+
+void vstage_shadow(const VstageShadowConfig *shadow) {
+    if (!g_vstage.initialized || !g_vstage.recording) return;
+    VstageEntry *e = slot_push_entry(&g_vstage.slots[g_vstage.write_slot], VSTAGE_ENT_SHADOW);
+    if (!e) return;
+    if (shadow) {
+        e->u.shadow.shadow = *shadow;
+    } else {
+        vstage_shadow_defaults(&e->u.shadow.shadow);
+    }
+}
+
+void vstage_post(const VstagePostParams *post) {
+    if (!g_vstage.initialized || !g_vstage.recording) return;
+    VstageEntry *e = slot_push_entry(&g_vstage.slots[g_vstage.write_slot], VSTAGE_ENT_POST);
+    if (!e) return;
+    if (post) {
+        e->u.post.post = *post;
+    } else {
+        vstage_post_defaults(&e->u.post.post);
+    }
 }
 
 VstageResult vstage_draw_batch(const VstageMaterial *mat,
@@ -231,7 +291,6 @@ VstageResult vstage_draw_batch(const VstageMaterial *mat,
 
     VstageStepSlot *slot = &g_vstage.slots[g_vstage.write_slot];
 
-    /* Snapshot pose matrices into step arena so caller stack transforms stay safe */
     size_t mtx_bytes = sizeof(VstageMat34) * (size_t)pose->count;
     VstageMat34 *now_copy = (VstageMat34 *)slot_alloc(slot, mtx_bytes, 16u);
     if (!now_copy) return VSTAGE_ERR_ARENA_FULL;
@@ -264,6 +323,50 @@ VstageResult vstage_draw_batch(const VstageMaterial *mat,
     }
 
     slot->draws_recorded++;
+    return VSTAGE_OK;
+}
+
+VstageResult vstage_draw_mesh(const VstageMesh *mesh,
+                              const VstagePose *pose,
+                              const VstageMaterial *materials,
+                              uint32_t material_count) {
+    if (!g_vstage.initialized) return VSTAGE_ERR_NOT_INIT;
+    if (!g_vstage.recording) return VSTAGE_ERR_STATE;
+    if (!mesh || !pose || !pose->now || pose->count == 0u || !materials || material_count == 0u) {
+        return VSTAGE_ERR_INVALID_ARG;
+    }
+
+    VstageStepSlot *slot = &g_vstage.slots[g_vstage.write_slot];
+
+    size_t mtx_bytes = sizeof(VstageMat34) * (size_t)pose->count;
+    VstageMat34 *now_copy = (VstageMat34 *)slot_alloc(slot, mtx_bytes, 16u);
+    if (!now_copy) return VSTAGE_ERR_ARENA_FULL;
+    memcpy(now_copy, pose->now, mtx_bytes);
+
+    VstageMat34 *before_copy = NULL;
+    if (pose->before) {
+        before_copy = (VstageMat34 *)slot_alloc(slot, mtx_bytes, 16u);
+        if (!before_copy) return VSTAGE_ERR_ARENA_FULL;
+        memcpy(before_copy, pose->before, mtx_bytes);
+    }
+
+    size_t mat_bytes = sizeof(VstageMaterial) * (size_t)material_count;
+    VstageMaterial *mat_copy = (VstageMaterial *)slot_alloc(slot, mat_bytes, 8u);
+    if (!mat_copy) return VSTAGE_ERR_ARENA_FULL;
+    memcpy(mat_copy, materials, mat_bytes);
+
+    VstageEntry *e = slot_push_entry(slot, VSTAGE_ENT_MESH);
+    if (!e) return VSTAGE_ERR_ARENA_FULL;
+
+    e->u.mesh.mesh           = mesh;
+    e->u.mesh.pose_now       = now_copy;
+    e->u.mesh.pose_before    = before_copy;
+    e->u.mesh.pose_count     = pose->count;
+    e->u.mesh.pose_flags     = pose->flags;
+    e->u.mesh.materials      = mat_copy;
+    e->u.mesh.material_count = material_count;
+
+    slot->draws_recorded += mesh->submesh_count;
     return VSTAGE_OK;
 }
 

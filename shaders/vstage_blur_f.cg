@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: MIT */
+/* 5-tap separable Gaussian blur for quarter-res bloom & DoF (FP16 parallel) */
+half4 main(
+    float2 v_uv : TEXCOORD0,
+    uniform sampler2D u_src : TEXUNIT0,
+    uniform float4 u_step /* xy = texel step direction */
+) : COLOR {
+    half4 acc = tex2D<half4>(u_src, v_uv) * 0.28h;
+    acc += tex2D<half4>(u_src, v_uv + u_step.xy * 1.3846h) * 0.24h;
+    acc += tex2D<half4>(u_src, v_uv - u_step.xy * 1.3846h) * 0.24h;
+    acc += tex2D<half4>(u_src, v_uv + u_step.xy * 3.2308h) * 0.12h;
+    acc += tex2D<half4>(u_src, v_uv - u_step.xy * 3.2308h) * 0.12h;
+    return acc;
+}

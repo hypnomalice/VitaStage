@@ -1,0 +1,44 @@
+/* SPDX-License-Identifier: MIT */
+/* Branchless parallel SGX543 metallic Blinn-Phong specular vertex shader */
+void main(
+    float3 a_pos,
+    float3 a_nrm,
+    float2 a_uv,
+    float4 a_col,
+    uniform float4 u_mvp[4],
+    uniform float4 u_shd_mvp[4],
+    uniform float4 u_light_dir,
+    uniform float4 u_eye_obj,
+    uniform float4 u_light_col,
+    uniform float4 u_light_amb,
+    uniform float4 u_mat_cfg,  /* x=spec_power, y=spec_strength, z=fog_start, w=fog_inv_span */
+    out float4 o_pos : POSITION,
+    out float2 o_uv  : TEXCOORD0,
+    out half4  o_col : TEXCOORD1,
+    out float4 o_shd : TEXCOORD2
+) {
+    float4 p = float4(a_pos, 1.0f);
+    o_pos = float4(dot(u_mvp[0], p), dot(u_mvp[1], p), dot(u_mvp[2], p), dot(u_mvp[3], p));
+    o_uv  = a_uv;
+
+    float3 n = a_nrm * rsqrt(dot(a_nrm, a_nrm) + 1e-8f);
+    float3 vdir = u_eye_obj.xyz - a_pos;
+    vdir *= rsqrt(dot(vdir, vdir) + 1e-8f);
+    float3 hvec = u_light_dir.xyz + vdir;
+    hvec *= rsqrt(dot(hvec, hvec) + 1e-8f);
+
+    float ndl = max(dot(n, u_light_dir.xyz), 0.0f);
+    float ndh = max(dot(n, hvec), 0.0f);
+    float spec = pow(ndh, max(u_mat_cfg.x, 2.0f)) * u_mat_cfg.y;
+    float fres = 1.0f - max(dot(n, vdir), 0.0f);
+    float env = fres * fres * 0.35f;
+
+    float3 lit = u_light_amb.rgb + u_light_col.rgb * (ndl * 0.65f + spec + env);
+    o_col = (half4)float4(a_col.rgb * lit, a_col.a);
+
+    float sx = dot(u_shd_mvp[0], p) * 0.5f + 0.5f;
+    float sy = 0.5f - dot(u_shd_mvp[1], p) * 0.5f;
+    float sz = dot(u_shd_mvp[2], p);
+    float fog = saturate((o_pos.w - u_mat_cfg.z) * u_mat_cfg.w);
+    o_shd = float4(sx, sy, sz, fog);
+}
