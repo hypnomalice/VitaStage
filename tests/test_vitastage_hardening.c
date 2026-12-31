@@ -202,6 +202,40 @@ static void test_cadence_hysteresis_and_moving_shadow(void) {
     }
     assert(cad.active_mode == VSTAGE_CADENCE_30_TO_60);
     assert(vstage_cadence_subframes(&cad, alphas) == 2u);
+
+    /* Moving-vertex shadow caster at alpha=0.5 vs alpha=1.0 must shift rendered shadow/geometry */
+    VstageMovingVertex mv_tri[3] = {
+        { -0.4f,  0.4f, -2.0f, vstage_movement(0.5f, 0.0f, 0.0f), 0.0f, 0.0f, 255, 255, 255, 255 },
+        { -0.4f, -0.4f, -2.0f, vstage_movement(0.5f, 0.0f, 0.0f), 0.0f, 1.0f, 255, 255, 255, 255 },
+        {  0.4f,  0.0f, -2.0f, vstage_movement(0.5f, 0.0f, 0.0f), 1.0f, 0.5f, 255, 255, 255, 255 }
+    };
+    VstageMaterial mat;
+    vstage_material_defaults(&mat);
+    mat.shader = VSTAGE_SHADER_UNLIT_TEX;
+    mat.flags  = VSTAGE_MAT_FLAG_CAST_SHADOW;
+    VstageMat44 proj = vstage_mat44_perspective(1.0f, 160.0f / 96.0f, 0.1f, 20.0f);
+    VstageMat34 id   = vstage_mat34_identity();
+    VstagePose p     = { &id, NULL, 1u, 0u };
+    VstageShadowConfig shd;
+    vstage_shadow_defaults(&shd);
+    shd.enabled = true;
+
+    assert(vstage_begin_step(99u) == VSTAGE_OK);
+    vstage_clear(0x000000FFu, 1.0f, 0u);
+    vstage_camera(&proj, &id, NULL);
+    vstage_shadow(&shd);
+    assert(vstage_draw_batch(&mat, &p, VSTAGE_PRIM_TRIANGLES, VSTAGE_VTX_MOVING,
+                             mv_tri, 3u, NULL, 0u, NULL) == VSTAGE_OK);
+    assert(vstage_end_step() == VSTAGE_OK);
+    assert(vstage_render_subframe(0.5f) == VSTAGE_OK);
+    uint32_t w = 0u, h = 0u;
+    const uint8_t *fb_mid = vstage_host_get_rgba8(&w, &h);
+    assert(fb_mid != NULL && w == 160u && h == 96u);
+    uint8_t mid_copy[160u * 96u * 4u];
+    memcpy(mid_copy, fb_mid, sizeof(mid_copy));
+    assert(vstage_render_subframe(1.0f) == VSTAGE_OK);
+    const uint8_t *fb_now = vstage_host_get_rgba8(&w, &h);
+    assert(memcmp(mid_copy, fb_now, sizeof(mid_copy)) != 0);
 }
 
 int main(void) {

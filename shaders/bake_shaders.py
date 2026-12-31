@@ -53,7 +53,7 @@ def main() -> int:
         "#endif /* VSTAGE_SHADER_BANK_DATA_H */",
         "",
     ])
-    HDR_OUT.write_text("\n".join(lines), encoding="utf-8")
+    HDR_OUT.write_text("\n".join(lines), encoding="utf-8", newline="\n")
     print(f"Wrote {HDR_OUT} ({len(raw)} bytes)")
     return 0
 

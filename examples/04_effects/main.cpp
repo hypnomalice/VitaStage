@@ -228,6 +228,29 @@ static void render_scene(uint64_t step_id, float cam_yaw, float prev_yaw, float 
     float bob = 2.05f + 0.22f * std::sin(time_sec * 2.4f);
     auto sp_now = vstage_mat34_translate(std::cos(sa) * 1.65f, bob, std::sin(sa) * 1.65f);
     (void)draw_mesh(sc.spirit_mesh, pose(sp_now), std::span(&spirit_mat, 1u));
+
+    /* Waving VSTAGE_VTX_MOVING pennant on the lighthouse casting an interpolated 30->60 shadow */
+    float w_now = std::sin(time_sec * 4.5f) * 0.22f;
+    float w_prv = std::sin((time_sec - (1.0f / 30.0f)) * 4.5f) * 0.22f;
+    float dw    = w_now - w_prv;
+    VstageMovingVertex flag_v[6] = {
+        { 0.0f,  3.55f, 0.0f,         vstage_movement(0.0f, 0.0f, 0.0f), 0.0f, 0.0f, 245, 200,  55, 255 },
+        { 0.0f,  3.22f, 0.0f,         vstage_movement(0.0f, 0.0f, 0.0f), 0.0f, 1.0f, 225,  60,  50, 255 },
+        { 0.95f, 3.38f, w_now,        vstage_movement(0.0f, 0.0f, dw),   1.0f, 0.5f, 245, 200,  55, 255 },
+        /* Back face so pennant is visible & casts shadow from any wind angle */
+        { 0.0f,  3.55f, 0.0f,         vstage_movement(0.0f, 0.0f, 0.0f), 0.0f, 0.0f, 245, 200,  55, 255 },
+        { 0.95f, 3.38f, w_now,        vstage_movement(0.0f, 0.0f, dw),   1.0f, 0.5f, 245, 200,  55, 255 },
+        { 0.0f,  3.22f, 0.0f,         vstage_movement(0.0f, 0.0f, 0.0f), 0.0f, 1.0f, 225,  60,  50, 255 }
+    };
+    VstageMaterial flag_mat;
+    vstage_material_defaults(&flag_mat);
+    flag_mat.shader = VSTAGE_SHADER_UNLIT_TEX;
+    flag_mat.cull   = VSTAGE_CULL_NONE;
+    flag_mat.flags  = VSTAGE_MAT_FLAG_CAST_SHADOW;
+    VstageBounds flag_b = { 0.45f, 3.38f, 0.0f, 0.75f };
+    VstagePose flag_p = { &id, nullptr, 1u, 0u };
+    (void)vstage_draw_batch(&flag_mat, &flag_p, VSTAGE_PRIM_TRIANGLES, VSTAGE_VTX_MOVING,
+                            flag_v, 6u, nullptr, 0u, &flag_b);
 }
 
 int main(int argc, char **argv) {

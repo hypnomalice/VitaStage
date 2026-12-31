@@ -867,13 +867,13 @@ static void record_one_draw(VgxmDeferredContext *dctx,
             }
             if (g_vita.v_shd_mvp[vi].param) {
                 if (it->has_smvp) {
-                    vgxm_uniform_write_fast(vub, g_vita.v_shd_mvp[vi], &it->smvp.m[0][0], 16u);
+                    vgxm_uniform_write_fast(vub, g_vita.v_shd_mvp[vi], &it->smvp.m[0][0], 12u);
                 } else if (job->want_shadows && (mat->flags & VSTAGE_MAT_FLAG_RECEIVE_SHADOW)) {
                     VstageMat44 smvp = vstage_mat44_mul_mat34(shadow_vp, model);
-                    vgxm_uniform_write_fast(vub, g_vita.v_shd_mvp[vi], &smvp.m[0][0], 16u);
+                    vgxm_uniform_write_fast(vub, g_vita.v_shd_mvp[vi], &smvp.m[0][0], 12u);
                 } else {
-                    static const float kZeroMat[16] = {0};
-                    vgxm_uniform_write_fast(vub, g_vita.v_shd_mvp[vi], kZeroMat, 16u);
+                    static const float kZeroMat[12] = {0};
+                    vgxm_uniform_write_fast(vub, g_vita.v_shd_mvp[vi], kZeroMat, 12u);
                 }
             }
             if (g_vita.v_light_col[vi].param) {
@@ -1008,7 +1008,7 @@ static void record_shadow_draw(VgxmDeferredContext *sdctx,
     void *vub = vgxm_dctx_reserve_vertex_uniforms(sdctx);
     if (vub) {
         uint32_t svi = (layout == VSTAGE_VTX_MOVING) ? VSH_SHADOW_MOVING : VSH_SHADOW;
-        vgxm_uniform_write_fast(vub, g_vita.v_mvp[svi], &smvp->m[0][0], 16u);
+        vgxm_uniform_write_fast(vub, g_vita.v_mvp[svi], &smvp->m[0][0], 12u);
         if (layout == VSTAGE_VTX_MOVING) {
             float interp[4] = { (1.0f - alpha) / VSTAGE_MOVEMENT_SCALE, 0.0f, 0.0f, 0.0f };
             vgxm_uniform_write_fast(vub, g_vita.v_shd_interp, interp, 4u);

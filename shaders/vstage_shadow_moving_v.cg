@@ -3,11 +3,11 @@
 void main(
     float3 a_pos,
     float4 a_delta,
-    uniform float4 u_mvp[4],
+    uniform float4 u_mvp[3],
     uniform float4 u_interp,
     out float4 o_pos : POSITION
 ) {
     float3 pos = a_pos - a_delta.xyz * u_interp.x;
     float4 p = float4(pos, 1.0f);
-    o_pos = float4(dot(u_mvp[0], p), dot(u_mvp[1], p), dot(u_mvp[2], p), dot(u_mvp[3], p));
+    o_pos = float4(dot(u_mvp[0], p), dot(u_mvp[1], p), dot(u_mvp[2], p), 1.0f);
 }

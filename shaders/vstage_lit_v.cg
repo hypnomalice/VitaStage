@@ -6,7 +6,7 @@ void main(
     float2 a_uv,
     float4 a_col,
     uniform float4 u_mvp[4],
-    uniform float4 u_shd_mvp[4],
+    uniform float4 u_shd_mvp[3],
     uniform float4 u_light_dir,
     uniform float4 u_light_col,
     uniform float4 u_light_amb,
