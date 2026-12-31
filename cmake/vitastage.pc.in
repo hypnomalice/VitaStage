@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: VitaStage
+Description: Two-thread TBDR recorded render engine for PS Vita ports and homebrew
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lVitaStage @VITASTAGE_PC_LIBS@
+Cflags: -I${includedir}

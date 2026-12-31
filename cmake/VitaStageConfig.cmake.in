@@ -1,0 +1,13 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+if(VITA)
+    find_dependency(VitaGXM)
+    find_dependency(VitaCore)
+    find_dependency(VitaBake)
+else()
+    find_dependency(Threads)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/VitaStageTargets.cmake")
+check_required_components(VitaStage)

@@ -1,0 +1,8 @@
+/* SPDX-License-Identifier: MIT */
+/* Zero-discard FP16 vertex-color fragment shader (full SGX543 TBDR HSR) */
+half4 main(
+    half4 v_col : TEXCOORD0,
+    uniform half4 u_tint
+) : COLOR {
+    return v_col * u_tint;
+}

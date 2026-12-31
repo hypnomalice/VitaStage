@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: MIT */
+/* FP16 alpha-cutout textured fragment shader (used only when VSTAGE_SHADER_ALPHATEST_TEX is set) */
+half4 main(
+    float2 v_uv : TEXCOORD0,
+    half4  v_col : TEXCOORD1,
+    uniform sampler2D u_tex0 : TEXUNIT0,
+    uniform half4 u_tint,
+    uniform half4 u_alpha
+) : COLOR {
+    half4 c = tex2D<half4>(u_tex0, v_uv) * v_col * u_tint;
+    if (c.a < u_alpha.x) {
+        discard;
+    }
+    return c;
+}

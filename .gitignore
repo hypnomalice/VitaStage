@@ -1,0 +1,14 @@
+build/
+build-*/
+*.vpk
+*.self
+*.velf
+*.elf
+*.o
+*.a
+*.png
+!docs/**/*.png
+.vscode/
+.DS_Store
+__pycache__/
+*.pyc
