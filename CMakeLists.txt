@@ -38,7 +38,9 @@ if(VITA)
         -Wall -Wextra -Wpedantic -Wno-unused-parameter
         -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard
         -fomit-frame-pointer -fno-math-errno -fno-trapping-math
+        -ffunction-sections -fdata-sections
     )
+    target_link_options(VitaStage INTERFACE -Wl,--gc-sections)
     target_link_libraries(VitaStage PUBLIC
         VitaGXM::VitaGXM
         VitaCore::VitaCore

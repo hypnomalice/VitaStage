@@ -23,6 +23,7 @@ def main() -> int:
         str(ROOT),
         "-o", str(GXB_OUT),
         "--fast-precision",
+        "--no-strip",
         "--audit",
     ]
     print(">>>", " ".join(cmd_compile))

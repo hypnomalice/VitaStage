@@ -251,9 +251,9 @@ static VgxmPipeline *ensure_shadow_pipeline(VstageVertexLayout layout) {
     pd.depth_test          = true;
     pd.depth_write         = true;
     pd.depth_func          = VGXM_DEPTH_LESS;
-    pd.cull                = VGXM_CULL_CW;
+    pd.cull                = VGXM_CULL_CCW; /* Front-face cull in shadow pass eliminates self-shadow acne */
     pd.depth_bias_factor   = 2;
-    pd.depth_bias_units    = 4;
+    pd.depth_bias_units    = 6;
     pd.output_format       = SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4;
     fill_vertex_layout(&pd, layout, true);
 

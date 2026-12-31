@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Quarter-res 4-tap depth-buffer ambient occlusion (FP16 parallel) */
+/* Quarter-res 4-tap branchless range-gated depth AO (FP16 parallel, zero surface acne) */
 half4 main(
     float2 v_uv : TEXCOORD0,
     uniform sampler2D u_depth : TEXUNIT0,
@@ -11,11 +11,10 @@ half4 main(
     float d2 = tex2D(u_depth, v_uv + float2( 0.0f,  u_ao_cfg.y)).r;
     float d3 = tex2D(u_depth, v_uv + float2( 0.0f, -u_ao_cfg.y)).r;
 
-    half occ = 0.0h;
-    occ += (half)saturate((dc - d0 - u_ao_cfg.z) * 45.0f);
-    occ += (half)saturate((dc - d1 - u_ao_cfg.z) * 45.0f);
-    occ += (half)saturate((dc - d2 - u_ao_cfg.z) * 45.0f);
-    occ += (half)saturate((dc - d3 - u_ao_cfg.z) * 45.0f);
-    half ao = saturate(1.0h - occ * 0.25h * (half)u_ao_cfg.w);
+    float b = max(u_ao_cfg.z, 0.004f);
+    float4 s = float4(dc - d0, dc - d1, dc - d2, dc - d3) - b;
+    float4 w = saturate(s * 28.0f) * step(s, float4(0.018f, 0.018f, 0.018f, 0.018f));
+    half occ = (half)dot(w, float4(0.25f, 0.25f, 0.25f, 0.25f));
+    half ao  = saturate(1.0h - occ * (half)u_ao_cfg.w);
     return half4(ao, ao, ao, 1.0h);
 }
