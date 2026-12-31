@@ -117,10 +117,13 @@ VstageResult vstage_audit_dump_txt(const char *path) {
  * ========================================================================= */
 
 static VstageGcxBridgeState g_gcx_bridge;
+static VstageMat44          g_gcx_last_proj;
+static bool                 g_gcx_has_last_proj;
 
 VstageResult vstage_gcx_bridge_attach(void) {
     if (!vstage_is_initialized()) return VSTAGE_ERR_NOT_INIT;
     memset(&g_gcx_bridge, 0, sizeof(g_gcx_bridge));
+    g_gcx_has_last_proj = false;
     vstage_post_defaults(&g_gcx_bridge.post_override);
     g_gcx_bridge.attached = true;
     return VSTAGE_OK;
@@ -128,6 +131,7 @@ VstageResult vstage_gcx_bridge_attach(void) {
 
 void vstage_gcx_bridge_detach(void) {
     memset(&g_gcx_bridge, 0, sizeof(g_gcx_bridge));
+    g_gcx_has_last_proj = false;
 }
 
 void vstage_gcx_bridge_set_post(const VstagePostParams *post) {
@@ -143,6 +147,7 @@ void vstage_gcx_bridge_set_post(const VstagePostParams *post) {
 VstageResult vstage_gcx_bridge_begin_frame(uint64_t frame_id, uint32_t clear_rgba8, float clear_depth) {
     if (!g_gcx_bridge.attached) return VSTAGE_ERR_STATE;
     g_gcx_bridge.packets_forwarded = 0u;
+    g_gcx_has_last_proj = false;
     VstageResult r = vstage_begin_step(frame_id);
     if (r != VSTAGE_OK) return r;
     vstage_clear(clear_rgba8, clear_depth, 0u);
@@ -153,8 +158,12 @@ VstageResult vstage_gcx_bridge_submit_packet(const VstageGcxPacket *pkt) {
     if (!g_gcx_bridge.attached) return VSTAGE_ERR_STATE;
     if (!pkt || !pkt->vertices || pkt->vertex_count == 0u) return VSTAGE_ERR_INVALID_ARG;
 
-    /* GX packets already provide eye-space modelview + projection directly */
-    vstage_flat(&pkt->proj);
+    /* GX packets already provide eye-space modelview + projection directly; deduplicate unchanged proj */
+    if (!g_gcx_has_last_proj || memcmp(&g_gcx_last_proj, &pkt->proj, sizeof(VstageMat44)) != 0) {
+        vstage_flat(&pkt->proj);
+        g_gcx_last_proj     = pkt->proj;
+        g_gcx_has_last_proj = true;
+    }
 
     VstageMaterial mat = pkt->material;
     if (pkt->cast_shadow) {

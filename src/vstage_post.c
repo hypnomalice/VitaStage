@@ -42,7 +42,7 @@ void vstage_post_defaults(VstagePostParams *pp) {
     pp->ao_enabled       = false;
     pp->ao_radius        = 6.0f;
     pp->ao_strength      = 0.55f;
-    pp->ao_bias          = 0.002f;
+    pp->ao_bias          = 0.004f;
     pp->dof_enabled      = false;
     pp->dof_focus_depth  = 0.78f;
     pp->dof_range        = 0.14f;

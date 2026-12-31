@@ -4,6 +4,13 @@
 #include <math.h>
 #include <string.h>
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define VSTAGE_HAS_NEON 1
+#else
+#define VSTAGE_HAS_NEON 0
+#endif
+
 size_t vstage_vertex_stride(VstageVertexLayout layout) {
     switch (layout) {
         case VSTAGE_VTX_PLAIN:  return sizeof(VstagePlainVertex);
@@ -69,6 +76,19 @@ VstageMat34 vstage_mat34_scale(float sx, float sy, float sz) {
 
 VstageMat34 vstage_mat34_mul(const VstageMat34 *a, const VstageMat34 *b) {
     VstageMat34 r;
+#if VSTAGE_HAS_NEON
+    float32x4_t b0 = vld1q_f32(&b->m[0][0]);
+    float32x4_t b1 = vld1q_f32(&b->m[1][0]);
+    float32x4_t b2 = vld1q_f32(&b->m[2][0]);
+    for (int i = 0; i < 3; ++i) {
+        float32x4_t row = vmulq_n_f32(b0, a->m[i][0]);
+        row = vmlaq_n_f32(row, b1, a->m[i][1]);
+        row = vmlaq_n_f32(row, b2, a->m[i][2]);
+        float32x4_t tr = { 0.0f, 0.0f, 0.0f, a->m[i][3] };
+        row = vaddq_f32(row, tr);
+        vst1q_f32(&r.m[i][0], row);
+    }
+#else
     for (int i = 0; i < 3; ++i) {
         for (int j = 0; j < 3; ++j) {
             r.m[i][j] = a->m[i][0] * b->m[0][j]
@@ -80,6 +100,7 @@ VstageMat34 vstage_mat34_mul(const VstageMat34 *a, const VstageMat34 *b) {
                   + a->m[i][2] * b->m[2][3]
                   + a->m[i][3];
     }
+#endif
     return r;
 }
 
@@ -199,6 +220,19 @@ VstageMat44 vstage_mat44_ortho(float left, float right, float bottom, float top,
 
 VstageMat44 vstage_mat44_mul_mat34(const VstageMat44 *proj, const VstageMat34 *mv) {
     VstageMat44 r;
+#if VSTAGE_HAS_NEON
+    float32x4_t m0 = vld1q_f32(&mv->m[0][0]);
+    float32x4_t m1 = vld1q_f32(&mv->m[1][0]);
+    float32x4_t m2 = vld1q_f32(&mv->m[2][0]);
+    for (int i = 0; i < 4; ++i) {
+        float32x4_t row = vmulq_n_f32(m0, proj->m[i][0]);
+        row = vmlaq_n_f32(row, m1, proj->m[i][1]);
+        row = vmlaq_n_f32(row, m2, proj->m[i][2]);
+        float32x4_t tr = { 0.0f, 0.0f, 0.0f, proj->m[i][3] };
+        row = vaddq_f32(row, tr);
+        vst1q_f32(&r.m[i][0], row);
+    }
+#else
     for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 3; ++j) {
             r.m[i][j] = proj->m[i][0] * mv->m[0][j]
@@ -210,6 +244,7 @@ VstageMat44 vstage_mat44_mul_mat34(const VstageMat44 *proj, const VstageMat34 *m
                   + proj->m[i][2] * mv->m[2][3]
                   + proj->m[i][3];
     }
+#endif
     return r;
 }
 
@@ -250,6 +285,23 @@ void vstage_frustum_from_mat44(const VstageMat44 *vp, float out_planes[6][4]) {
 
 bool vstage_frustum_test_sphere(const float planes[6][4],
                                 float cx, float cy, float cz, float radius) {
+#if VSTAGE_HAS_NEON
+    /* Test planes 0..3 (Left/Right/Bottom/Top) simultaneously in one SIMD pass */
+    float32x4x4_t p03 = vld4q_f32(&planes[0][0]);
+    float32x4_t d = vmlaq_n_f32(p03.val[3], p03.val[0], cx);
+    d = vmlaq_n_f32(d, p03.val[1], cy);
+    d = vmlaq_n_f32(d, p03.val[2], cz);
+    uint32x4_t out = vcltq_f32(d, vdupq_n_f32(-radius));
+    uint64x2_t out64 = vreinterpretq_u64_u32(out);
+    if ((vgetq_lane_u64(out64, 0) | vgetq_lane_u64(out64, 1)) != 0u) {
+        return false;
+    }
+    for (int p = 4; p < 6; ++p) {
+        float dist = planes[p][0] * cx + planes[p][1] * cy + planes[p][2] * cz + planes[p][3];
+        if (dist < -radius) return false;
+    }
+    return true;
+#else
     for (int p = 0; p < 6; ++p) {
         float dist = planes[p][0] * cx + planes[p][1] * cy + planes[p][2] * cz + planes[p][3];
         if (dist < -radius) {
@@ -257,6 +309,7 @@ bool vstage_frustum_test_sphere(const float planes[6][4],
         }
     }
     return true;
+#endif
 }
 
 float vstage_mat34_max_scale(const VstageMat34 *m) {

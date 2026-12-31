@@ -30,6 +30,7 @@ enum {
     VSH_GHOST,
     VSH_WATER,
     VSH_SHADOW,
+    VSH_SHADOW_MOVING,
     VSH_FS,
     VSH_COUNT
 };
@@ -48,11 +49,41 @@ enum {
     FSH_COUNT
 };
 
-#define VSTAGE_BLEND_COUNT 4u
+#define VSTAGE_BLEND_COUNT    4u
+#define VSTAGE_SEQ_IBO_VERTS  16384u
+#define VSTAGE_MAX_SORT_ITEMS 4096u
 
 typedef struct {
     float x, y, u, v;
 } FsQuadVert;
+
+typedef struct {
+    const VstageMaterial *mat;
+    const void           *gpu_vb;
+    const uint16_t       *gpu_ib;
+    uint32_t              idx_count;
+    VstageMat34           model;
+    VstageMat44           smvp;
+    uint8_t               layout;
+    uint8_t               prim;
+    uint8_t               pose_flags;
+    uint8_t               has_smvp;
+} VstageDrawItem;
+
+typedef struct {
+    uint64_t key;
+    uint32_t idx;
+} VstageSortKey;
+
+typedef struct {
+    const VgxmPipeline *pipe;
+    uint32_t            fi;
+    float               tint[4];
+    float               fog_col[3];
+    float               extra0;
+    float               extra1;
+    bool                valid;
+} DctxFragCache;
 
 typedef struct {
     VgxmShader *vsh[VSH_COUNT];
@@ -67,6 +98,7 @@ typedef struct {
     VgxmUniform v_light_amb[VSH_COUNT];
     VgxmUniform v_mat_cfg[VSH_COUNT];
     VgxmUniform v_interp;
+    VgxmUniform v_shd_interp;
     VgxmUniform v_water_cfg;
 
     VgxmUniform f_tint[FSH_COUNT];
@@ -94,22 +126,27 @@ typedef struct {
     VgxmTexture         *white_tex;
     VgxmTexture         *black_tex;
     VgxmBuffer          *fs_quad_vb;
+    VgxmBuffer          *seq_ibo;
     VgxmDeferredContext *main_dctx;
     VgxmDeferredContext *shadow_dctx;
 
-    /* Offscreen TBDR targets (created when enable_post_targets == true) */
+    /* Persistent zero-alloc TBDR draw-sort buffers (used exclusively by Core-1 worker) */
+    VstageDrawItem *sort_items;
+    VstageSortKey  *sort_keys;
+
+    /* Lazily-allocated offscreen TBDR targets (created on-demand per active feature) */
     VgxmTarget *shadow_target;  /* 512x512 depth-only sampleable */
-    VgxmTarget *scene_target;   /* WxH color + sampleable depth */
-    VgxmTarget *bloom_a;        /* W/4 x H/4 */
-    VgxmTarget *bloom_b;        /* W/4 x H/4 */
-    VgxmTarget *dof_a;          /* W/4 x H/4 */
-    VgxmTarget *dof_b;          /* W/4 x H/4 */
-    VgxmTarget *ao_target;      /* W/4 x H/4 */
+    VgxmTarget *scene_target;   /* WxH RGBA8 (+ depth_sampleable only when AO/DoF/mist used) */
+    VgxmTarget *bloom_a;        /* W/4 x H/4 RGB565 */
+    VgxmTarget *post_scratch;   /* W/4 x H/4 RGB565 (shared by Bloom & DoF horizontal blur) */
+    VgxmTarget *dof_b;          /* W/4 x H/4 RGB565 */
+    VgxmTarget *ao_target;      /* W/4 x H/4 RGBA8 */
 
     uint32_t width;
     uint32_t height;
     bool     enable_worker;
-    bool     post_targets_ready;
+    bool     enable_post_targets;
+    bool     scene_has_depth_sampleable;
     bool     owns_vgxm;
     bool     owns_vcore;
     bool     initialized;
@@ -171,30 +208,30 @@ static void map_depth(VstageDepthMode d, bool *test, bool *write, VgxmDepthFunc 
     }
 }
 
-static void fill_vertex_layout(VgxmPipelineDesc *pd, VstageVertexLayout layout, bool pos_only) {
+static void fill_vertex_layout(VgxmPipelineDesc *pd, VstageVertexLayout layout, bool shadow_only) {
     pd->stream_count = 1u;
     pd->streams[0].index_source = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
     switch (layout) {
         case VSTAGE_VTX_PLAIN:
             pd->streams[0].stride = (uint16_t)sizeof(VstagePlainVertex);
             pd->attribs[0] = (VgxmVertexAttrib){ "a_pos", 0u, (uint16_t)offsetof(VstagePlainVertex, x), SCE_GXM_ATTRIBUTE_FORMAT_F32, 3u };
-            if (pos_only) { pd->attrib_count = 1u; return; }
+            if (shadow_only) { pd->attrib_count = 1u; return; }
             pd->attribs[1] = (VgxmVertexAttrib){ "a_col", 0u, (uint16_t)offsetof(VstagePlainVertex, r), SCE_GXM_ATTRIBUTE_FORMAT_U8N, 4u };
             pd->attrib_count = 2u;
             break;
         case VSTAGE_VTX_TEX:
             pd->streams[0].stride = (uint16_t)sizeof(VstageVertex);
             pd->attribs[0] = (VgxmVertexAttrib){ "a_pos", 0u, (uint16_t)offsetof(VstageVertex, x), SCE_GXM_ATTRIBUTE_FORMAT_F32, 3u };
-            if (pos_only) { pd->attrib_count = 1u; return; }
+            if (shadow_only) { pd->attrib_count = 1u; return; }
             pd->attribs[1] = (VgxmVertexAttrib){ "a_uv",  0u, (uint16_t)offsetof(VstageVertex, u), SCE_GXM_ATTRIBUTE_FORMAT_F32, 2u };
             pd->attribs[2] = (VgxmVertexAttrib){ "a_col", 0u, (uint16_t)offsetof(VstageVertex, r), SCE_GXM_ATTRIBUTE_FORMAT_U8N, 4u };
             pd->attrib_count = 3u;
             break;
         case VSTAGE_VTX_MOVING:
             pd->streams[0].stride = (uint16_t)sizeof(VstageMovingVertex);
-            pd->attribs[0] = (VgxmVertexAttrib){ "a_pos", 0u, (uint16_t)offsetof(VstageMovingVertex, x), SCE_GXM_ATTRIBUTE_FORMAT_F32, 3u };
-            if (pos_only) { pd->attrib_count = 1u; return; }
+            pd->attribs[0] = (VgxmVertexAttrib){ "a_pos",   0u, (uint16_t)offsetof(VstageMovingVertex, x),       SCE_GXM_ATTRIBUTE_FORMAT_F32, 3u };
             pd->attribs[1] = (VgxmVertexAttrib){ "a_delta", 0u, (uint16_t)offsetof(VstageMovingVertex, delta.x), SCE_GXM_ATTRIBUTE_FORMAT_S16, 4u };
+            if (shadow_only) { pd->attrib_count = 2u; return; }
             pd->attribs[2] = (VgxmVertexAttrib){ "a_uv",    0u, (uint16_t)offsetof(VstageMovingVertex, u),       SCE_GXM_ATTRIBUTE_FORMAT_F32, 2u };
             pd->attribs[3] = (VgxmVertexAttrib){ "a_col",   0u, (uint16_t)offsetof(VstageMovingVertex, r),       SCE_GXM_ATTRIBUTE_FORMAT_U8N, 4u };
             pd->attrib_count = 4u;
@@ -202,8 +239,8 @@ static void fill_vertex_layout(VgxmPipelineDesc *pd, VstageVertexLayout layout, 
         case VSTAGE_VTX_LIT:
         default:
             pd->streams[0].stride = (uint16_t)sizeof(VstageLitVertex);
-            pd->attribs[0] = (VgxmVertexAttrib){ "a_pos", 0u, (uint16_t)offsetof(VstageLitVertex, x), SCE_GXM_ATTRIBUTE_FORMAT_F32, 3u };
-            if (pos_only) { pd->attrib_count = 1u; return; }
+            pd->attribs[0] = (VgxmVertexAttrib){ "a_pos", 0u, (uint16_t)offsetof(VstageLitVertex, x),  SCE_GXM_ATTRIBUTE_FORMAT_F32, 3u };
+            if (shadow_only) { pd->attrib_count = 1u; return; }
             pd->attribs[1] = (VgxmVertexAttrib){ "a_nrm", 0u, (uint16_t)offsetof(VstageLitVertex, nx), SCE_GXM_ATTRIBUTE_FORMAT_F32, 3u };
             pd->attribs[2] = (VgxmVertexAttrib){ "a_uv",  0u, (uint16_t)offsetof(VstageLitVertex, u),  SCE_GXM_ATTRIBUTE_FORMAT_F32, 2u };
             pd->attribs[3] = (VgxmVertexAttrib){ "a_col", 0u, (uint16_t)offsetof(VstageLitVertex, r),  SCE_GXM_ATTRIBUTE_FORMAT_U8N, 4u };
@@ -244,7 +281,9 @@ static VgxmPipeline *ensure_shadow_pipeline(VstageVertexLayout layout) {
 
     VgxmPipelineDesc pd;
     vgxm_pipeline_desc_defaults(&pd);
-    pd.vertex_shader       = g_vita.vsh[VSH_SHADOW];
+    pd.vertex_shader       = (layout == VSTAGE_VTX_MOVING)
+                             ? g_vita.vsh[VSH_SHADOW_MOVING]
+                             : g_vita.vsh[VSH_SHADOW];
     pd.fragment_shader     = g_vita.fsh[FSH_SHADOW];
     pd.blend               = VGXM_BLEND_NONE;
     pd.color_write_disable = true;
@@ -299,9 +338,16 @@ static VgxmTexture *make_solid_tex(uint32_t abgr) {
     return vgxm_texture_create(&td);
 }
 
-static bool init_post_targets(uint32_t w, uint32_t h) {
-    uint32_t qw = (w / 4u) & ~1u; if (qw < 32u) qw = 32u;
-    uint32_t qh = (h / 4u) & ~1u; if (qh < 32u) qh = 32u;
+static void quarter_dims(uint32_t *out_qw, uint32_t *out_qh) {
+    uint32_t qw = (g_vita.width  / 4u) & ~1u; if (qw < 32u) qw = 32u;
+    uint32_t qh = (g_vita.height / 4u) & ~1u; if (qh < 32u) qh = 32u;
+    *out_qw = qw;
+    *out_qh = qh;
+}
+
+static bool ensure_shadow_target(void) {
+    if (!g_vita.enable_post_targets) return false;
+    if (g_vita.shadow_target) return true;
 
     VgxmTargetDesc sd;
     vgxm_target_desc_defaults(&sd, 512u, 512u);
@@ -310,34 +356,72 @@ static bool init_post_targets(uint32_t w, uint32_t h) {
     sd.with_depth       = true;
     sd.scenes_per_frame = 2u;
     g_vita.shadow_target = vgxm_target_create(&sd);
+    return g_vita.shadow_target != NULL;
+}
 
-    VgxmTargetDesc sc;
-    vgxm_target_desc_defaults(&sc, w, h);
-    sc.with_depth       = true;
-    sc.depth_sampleable = true;
-    sc.swizzled         = false;
-    sc.scenes_per_frame = 2u;
-    g_vita.scene_target = vgxm_target_create(&sc);
+static bool ensure_post_targets(const VstagePostParams *pp) {
+    if (!g_vita.enable_post_targets || !pp) return false;
 
-    VgxmTargetDesc qt;
-    vgxm_target_desc_defaults(&qt, qw, qh);
-    qt.with_depth = false; qt.swizzled = false; qt.scenes_per_frame = 2u;
-    g_vita.bloom_a        = vgxm_target_create(&qt);
-    g_vita.bloom_b        = vgxm_target_create(&qt);
-    g_vita.dof_a          = vgxm_target_create(&qt);
-    g_vita.dof_b          = vgxm_target_create(&qt);
-    g_vita.ao_target      = vgxm_target_create(&qt);
+    const bool need_depth = pp->ao_enabled || pp->dof_enabled || pp->mist_enabled;
 
-    return g_vita.shadow_target && g_vita.scene_target &&
-           g_vita.bloom_a && g_vita.bloom_b &&
-           g_vita.dof_a && g_vita.dof_b && g_vita.ao_target;
+    if (!g_vita.scene_target || (need_depth && !g_vita.scene_has_depth_sampleable)) {
+        if (g_vita.scene_target) {
+            vgxm_target_destroy(g_vita.scene_target);
+            g_vita.scene_target = NULL;
+            g_vita.scene_has_depth_sampleable = false;
+        }
+        VgxmTargetDesc sc;
+        vgxm_target_desc_defaults(&sc, g_vita.width, g_vita.height);
+        sc.with_depth       = true;
+        sc.depth_sampleable = need_depth; /* Avoid DF32M depth force-store when only Bloom/Tonemap runs */
+        sc.swizzled         = false;
+        sc.scenes_per_frame = 2u;
+        g_vita.scene_target = vgxm_target_create(&sc);
+        if (!g_vita.scene_target) return false;
+        g_vita.scene_has_depth_sampleable = need_depth;
+    }
+
+    uint32_t qw = 0u, qh = 0u;
+    quarter_dims(&qw, &qh);
+
+    VgxmTargetDesc qt565;
+    vgxm_target_desc_defaults(&qt565, qw, qh);
+    qt565.with_depth       = false;
+    qt565.swizzled         = false;
+    qt565.color_format     = VGXM_COLOR_RGB565; /* Half CDRAM & half PBE/texture bandwidth */
+    qt565.scenes_per_frame = 2u;
+
+    if (pp->bloom_enabled && !g_vita.bloom_a) {
+        g_vita.bloom_a = vgxm_target_create(&qt565);
+        if (!g_vita.bloom_a) return false;
+    }
+    if ((pp->bloom_enabled || pp->dof_enabled) && !g_vita.post_scratch) {
+        g_vita.post_scratch = vgxm_target_create(&qt565);
+        if (!g_vita.post_scratch) return false;
+    }
+    if (pp->dof_enabled && !g_vita.dof_b) {
+        g_vita.dof_b = vgxm_target_create(&qt565);
+        if (!g_vita.dof_b) return false;
+    }
+    if (pp->ao_enabled && !g_vita.ao_target) {
+        VgxmTargetDesc qao;
+        vgxm_target_desc_defaults(&qao, qw, qh);
+        qao.with_depth       = false;
+        qao.swizzled         = false;
+        qao.color_format     = VGXM_COLOR_RGBA8;
+        qao.scenes_per_frame = 2u;
+        g_vita.ao_target = vgxm_target_create(&qao);
+        if (!g_vita.ao_target) return false;
+    }
+    return true;
 }
 
 VstageResult vstage_backend_init(const VstageConfig *cfg) {
     memset(&g_vita, 0, sizeof(g_vita));
-    g_vita.width         = cfg->width;
-    g_vita.height        = cfg->height;
-    g_vita.enable_worker = cfg->enable_worker;
+    g_vita.width               = cfg->width;
+    g_vita.height              = cfg->height;
+    g_vita.enable_worker       = cfg->enable_worker;
+    g_vita.enable_post_targets = cfg->enable_post_targets;
 
     if (cfg->init_vitacore) {
         VcoreConfig vc;
@@ -375,7 +459,7 @@ VstageResult vstage_backend_init(const VstageConfig *cfg) {
     static const char *kVshNames[VSH_COUNT] = {
         "vstage_plain_v", "vstage_tex_v", "vstage_moving_v", "vstage_lit_v",
         "vstage_toon_v", "vstage_metal_v", "vstage_ghost_v", "vstage_water_v",
-        "vstage_shadow_v", "vstage_fs_v"
+        "vstage_shadow_v", "vstage_shadow_moving_v", "vstage_fs_v"
     };
     static const char *kFshNames[FSH_COUNT] = {
         "vstage_color_f", "vstage_tex_f", "vstage_tex_cutout_f", "vstage_surface_f",
@@ -394,8 +478,9 @@ VstageResult vstage_backend_init(const VstageConfig *cfg) {
         g_vita.v_light_amb[i] = vgxm_shader_uniform(g_vita.vsh[i], "u_light_amb");
         g_vita.v_mat_cfg[i]   = vgxm_shader_uniform(g_vita.vsh[i], "u_mat_cfg");
     }
-    g_vita.v_interp    = vgxm_shader_uniform(g_vita.vsh[VSH_MOVING], "u_interp");
-    g_vita.v_water_cfg = vgxm_shader_uniform(g_vita.vsh[VSH_WATER],  "u_water_cfg");
+    g_vita.v_interp     = vgxm_shader_uniform(g_vita.vsh[VSH_MOVING],        "u_interp");
+    g_vita.v_shd_interp = vgxm_shader_uniform(g_vita.vsh[VSH_SHADOW_MOVING], "u_interp");
+    g_vita.v_water_cfg  = vgxm_shader_uniform(g_vita.vsh[VSH_WATER],         "u_water_cfg");
 
     for (uint32_t i = 0; i < FSH_COUNT; ++i) {
         g_vita.fsh[i] = vgxm_bank_get_shader(g_vita.bank, kFshNames[i], VGXM_STAGE_FRAGMENT);
@@ -428,6 +513,15 @@ VstageResult vstage_backend_init(const VstageConfig *cfg) {
     VgxmBufferDesc qbd = { sizeof(kFsQuad), 16u, VGXM_MEM_CDRAM, kFsQuad };
     g_vita.fs_quad_vb = vgxm_buffer_create(&qbd);
 
+    /* Shared static sequential 16-bit IBO in CDRAM for non-indexed VSTAGE_ENT_DRAW batches */
+    uint16_t *seq_tmp = (uint16_t *)malloc(VSTAGE_SEQ_IBO_VERTS * sizeof(uint16_t));
+    if (seq_tmp) {
+        for (uint32_t k = 0u; k < VSTAGE_SEQ_IBO_VERTS; ++k) seq_tmp[k] = (uint16_t)k;
+        VgxmBufferDesc sbd = { VSTAGE_SEQ_IBO_VERTS * sizeof(uint16_t), 16u, VGXM_MEM_CDRAM, seq_tmp };
+        g_vita.seq_ibo = vgxm_buffer_create(&sbd);
+        free(seq_tmp);
+    }
+
     g_vita.pipe_bloom_ext = create_fs_pipeline(g_vita.fsh[FSH_BLOOM_EXT]);
     g_vita.pipe_blur      = create_fs_pipeline(g_vita.fsh[FSH_BLUR]);
     g_vita.pipe_ao        = create_fs_pipeline(g_vita.fsh[FSH_AO]);
@@ -449,13 +543,12 @@ VstageResult vstage_backend_init(const VstageConfig *cfg) {
     sdd.transient_bytes = 512u * 1024u;
     g_vita.shadow_dctx  = vgxm_deferred_create(&sdd);
 
-    if (!g_vita.main_dctx || !g_vita.shadow_dctx) {
+    g_vita.sort_items = (VstageDrawItem *)malloc(sizeof(VstageDrawItem) * VSTAGE_MAX_SORT_ITEMS);
+    g_vita.sort_keys  = (VstageSortKey *)malloc(sizeof(VstageSortKey) * VSTAGE_MAX_SORT_ITEMS);
+
+    if (!g_vita.main_dctx || !g_vita.shadow_dctx || !g_vita.sort_items || !g_vita.sort_keys) {
         vstage_backend_shutdown();
         return VSTAGE_ERR_OOM;
-    }
-
-    if (cfg->enable_post_targets) {
-        g_vita.post_targets_ready = init_post_targets(g_vita.width, g_vita.height);
     }
 
     g_vita.initialized = true;
@@ -468,14 +561,17 @@ void vstage_backend_shutdown(void) {
     if (g_vita.shadow_target)  vgxm_target_destroy(g_vita.shadow_target);
     if (g_vita.scene_target)   vgxm_target_destroy(g_vita.scene_target);
     if (g_vita.bloom_a)        vgxm_target_destroy(g_vita.bloom_a);
-    if (g_vita.bloom_b)        vgxm_target_destroy(g_vita.bloom_b);
-    if (g_vita.dof_a)          vgxm_target_destroy(g_vita.dof_a);
+    if (g_vita.post_scratch)   vgxm_target_destroy(g_vita.post_scratch);
     if (g_vita.dof_b)          vgxm_target_destroy(g_vita.dof_b);
     if (g_vita.ao_target)      vgxm_target_destroy(g_vita.ao_target);
 
     if (g_vita.main_dctx)      vgxm_deferred_destroy(g_vita.main_dctx);
     if (g_vita.shadow_dctx)    vgxm_deferred_destroy(g_vita.shadow_dctx);
     if (g_vita.fs_quad_vb)     vgxm_buffer_destroy(g_vita.fs_quad_vb);
+    if (g_vita.seq_ibo)        vgxm_buffer_destroy(g_vita.seq_ibo);
+
+    free(g_vita.sort_items);
+    free(g_vita.sort_keys);
 
     if (g_vita.pipe_bloom_ext) vgxm_pipeline_destroy(g_vita.pipe_bloom_ext);
     if (g_vita.pipe_blur)      vgxm_pipeline_destroy(g_vita.pipe_blur);
@@ -637,16 +733,58 @@ typedef struct {
     float                 build_ms;
 } VstageWorkerJob;
 
+static uint64_t make_draw_sort_key(const VstageMaterial *mat,
+                                   VstageVertexLayout layout,
+                                   const void *gpu_vb,
+                                   uint32_t seq_idx) {
+    uint32_t bucket;
+    if (mat->blend != VSTAGE_BLEND_OPAQUE) {
+        /* Preserve exact submission order for alpha/additive/multiply transparents */
+        return (3ULL << 62) | (uint64_t)seq_idx;
+    }
+    if (mat->shader == VSTAGE_SHADER_WATER)              bucket = 2u;
+    else if (mat->shader == VSTAGE_SHADER_ALPHATEST_TEX) bucket = 1u;
+    else                                                 bucket = 0u;
+
+    uint32_t vi = select_vsh_index(layout, mat->shader);
+    uint32_t fi = select_fsh_index(layout, mat->shader);
+    uint32_t bi = (uint32_t)mat->blend;
+    uint64_t pipe_bits = ((uint64_t)vi << 5) | ((uint64_t)fi << 2) | (uint64_t)bi;
+
+    const void *tex_ptr = (mat->shader != VSTAGE_SHADER_UNLIT_COLOR && mat->tex0)
+                        ? (const void *)mat->tex0->vgxm_tex
+                        : (const void *)g_vita.white_tex;
+    uint64_t tex_bits = ((uintptr_t)tex_ptr >> 4) & 0xFFFFFULL;
+    uint64_t vbo_bits = ((uintptr_t)gpu_vb >> 4) & 0xFFFFFULL;
+
+    return ((uint64_t)bucket << 62)
+         | (pipe_bits << 52)
+         | (tex_bits << 32)
+         | (vbo_bits << 12)
+         | (uint64_t)(seq_idx & 0xFFFu);
+}
+
+static void sort_draw_keys(VstageSortKey *arr, uint32_t n) {
+    static const uint32_t kGaps[] = { 701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u };
+    for (uint32_t g = 0u; g < sizeof(kGaps) / sizeof(kGaps[0]); ++g) {
+        uint32_t gap = kGaps[g];
+        if (gap >= n) continue;
+        for (uint32_t i = gap; i < n; ++i) {
+            VstageSortKey tmp = arr[i];
+            uint32_t j = i;
+            while (j >= gap && arr[j - gap].key > tmp.key) {
+                arr[j] = arr[j - gap];
+                j -= gap;
+            }
+            arr[j] = tmp;
+        }
+    }
+}
+
 static void record_one_draw(VgxmDeferredContext *dctx,
-                            const VgxmPipeline **io_bound,
-                            const VstageMaterial *mat,
-                            VstageVertexLayout layout,
-                            VstagePrimitive prim,
-                            const void *gpu_vb,
-                            const uint16_t *gpu_ib,
-                            uint32_t idx_count,
-                            const VstageMat34 *model,
-                            const VstageMat34 *view,
+                            DctxFragCache *fcache,
+                            const VstageDrawItem *it,
+                            const VstageMat44 *vp,
                             const VstageMat44 *proj,
                             const VstageMat44 *shadow_vp,
                             const VstageShadowConfig *shd_cfg,
@@ -655,8 +793,11 @@ static void record_one_draw(VgxmDeferredContext *dctx,
                             VstageVec3 cam_world,
                             float alpha,
                             float time_sec,
-                            uint8_t pose_flags,
                             VstageWorkerJob *job) {
+    const VstageMaterial *mat = it->mat;
+    const VstageVertexLayout layout = (VstageVertexLayout)it->layout;
+    const VstagePrimitive prim = (VstagePrimitive)it->prim;
+
     uint32_t vi = select_vsh_index(layout, mat->shader);
     uint32_t fi = select_fsh_index(layout, mat->shader);
     uint32_t bi = (uint32_t)mat->blend;
@@ -672,18 +813,18 @@ static void record_one_draw(VgxmDeferredContext *dctx,
         ? mat->tex0->vgxm_tex
         : g_vita.white_tex;
 
-    VstageMat34 mv = (pose_flags & VSTAGE_POSE_FLAG_EYE_SPACE)
-                   ? *model
-                   : vstage_mat34_mul(view, model);
-    VstageMat44 mvp = vstage_mat44_mul_mat34(proj, &mv);
+    /* Single matrix multiply: proj*model for eye-space, or pre-multiplied vp*model for world-space */
+    const VstageMat44 *vp_or_proj = (it->pose_flags & VSTAGE_POSE_FLAG_EYE_SPACE) ? proj : vp;
+    VstageMat44 mvp = vstage_mat44_mul_mat34(vp_or_proj, &it->model);
 
-    if (*io_bound != pipe) {
+    if (fcache->pipe != pipe) {
         vgxm_dctx_bind_pipeline(dctx, pipe);
-        *io_bound = pipe;
+        fcache->pipe  = pipe;
+        fcache->valid = false; /* New fragment program requires fresh default uniform buffer */
     }
     vgxm_dctx_set_depth_state(dctx, dtest, dwrite, dfunc);
     vgxm_dctx_set_cull(dctx, map_cull(mat->cull));
-    vgxm_dctx_bind_vertex_stream(dctx, 0u, gpu_vb);
+    vgxm_dctx_bind_vertex_stream(dctx, 0u, it->gpu_vb);
     if (fi != FSH_COLOR) {
         vgxm_dctx_bind_texture(dctx, 0u, tex);
     }
@@ -706,26 +847,43 @@ static void record_one_draw(VgxmDeferredContext *dctx,
             float interp[4] = { (1.0f - alpha) / VSTAGE_MOVEMENT_SCALE, 0.0f, 0.0f, 0.0f };
             vgxm_uniform_write_fast(vub, g_vita.v_interp, interp, 4u);
         } else if (vi >= VSH_LIT && vi <= VSH_WATER) {
-            float lx = model->m[0][0]*light->dir[0] + model->m[1][0]*light->dir[1] + model->m[2][0]*light->dir[2];
-            float ly = model->m[0][1]*light->dir[0] + model->m[1][1]*light->dir[1] + model->m[2][1]*light->dir[2];
-            float lz = model->m[0][2]*light->dir[0] + model->m[1][2]*light->dir[1] + model->m[2][2]*light->dir[2];
-            float ll = sqrtf(lx*lx + ly*ly + lz*lz);
-            if (ll > 1e-6f) { lx /= ll; ly /= ll; lz /= ll; }
-            float ld[4] = { lx, ly, lz, 0.0f };
-            float lc[4] = { light->color[0], light->color[1], light->color[2], 1.0f };
-            float la[4] = { light->ambient[0], light->ambient[1], light->ambient[2], 1.0f };
-            VstageVec3 eye_obj = vstage_world_to_object_pos(model, cam_world);
-            float eo[4] = { eye_obj.x, eye_obj.y, eye_obj.z, 1.0f };
-
-            if (g_vita.v_shd_mvp[vi].param) {
-                VstageMat44 smvp = vstage_mat44_mul_mat34(shadow_vp, model);
-                vgxm_uniform_write_fast(vub, g_vita.v_shd_mvp[vi], &smvp.m[0][0], 16u);
+            const VstageMat34 *model = &it->model;
+            if (g_vita.v_light_dir[vi].param) {
+                float lx = model->m[0][0]*light->dir[0] + model->m[1][0]*light->dir[1] + model->m[2][0]*light->dir[2];
+                float ly = model->m[0][1]*light->dir[0] + model->m[1][1]*light->dir[1] + model->m[2][1]*light->dir[2];
+                float lz = model->m[0][2]*light->dir[0] + model->m[1][2]*light->dir[1] + model->m[2][2]*light->dir[2];
+                float ll = sqrtf(lx*lx + ly*ly + lz*lz);
+                if (ll > 1e-6f) {
+                    float inv_l = 1.0f / ll;
+                    lx *= inv_l; ly *= inv_l; lz *= inv_l;
+                }
+                float ld[4] = { lx, ly, lz, 0.0f };
+                vgxm_uniform_write_fast(vub, g_vita.v_light_dir[vi], ld, 4u);
             }
-            if (g_vita.v_light_dir[vi].param) vgxm_uniform_write_fast(vub, g_vita.v_light_dir[vi], ld, 4u);
-            if (g_vita.v_eye_obj[vi].param)   vgxm_uniform_write_fast(vub, g_vita.v_eye_obj[vi],   eo, 4u);
-            if (g_vita.v_light_col[vi].param) vgxm_uniform_write_fast(vub, g_vita.v_light_col[vi], lc, 4u);
-            if (g_vita.v_light_amb[vi].param) vgxm_uniform_write_fast(vub, g_vita.v_light_amb[vi], la, 4u);
-
+            if (g_vita.v_eye_obj[vi].param) {
+                VstageVec3 eye_obj = vstage_world_to_object_pos(model, cam_world);
+                float eo[4] = { eye_obj.x, eye_obj.y, eye_obj.z, 1.0f };
+                vgxm_uniform_write_fast(vub, g_vita.v_eye_obj[vi], eo, 4u);
+            }
+            if (g_vita.v_shd_mvp[vi].param) {
+                if (it->has_smvp) {
+                    vgxm_uniform_write_fast(vub, g_vita.v_shd_mvp[vi], &it->smvp.m[0][0], 16u);
+                } else if (job->want_shadows && (mat->flags & VSTAGE_MAT_FLAG_RECEIVE_SHADOW)) {
+                    VstageMat44 smvp = vstage_mat44_mul_mat34(shadow_vp, model);
+                    vgxm_uniform_write_fast(vub, g_vita.v_shd_mvp[vi], &smvp.m[0][0], 16u);
+                } else {
+                    static const float kZeroMat[16] = {0};
+                    vgxm_uniform_write_fast(vub, g_vita.v_shd_mvp[vi], kZeroMat, 16u);
+                }
+            }
+            if (g_vita.v_light_col[vi].param) {
+                float lc[4] = { light->color[0], light->color[1], light->color[2], 1.0f };
+                vgxm_uniform_write_fast(vub, g_vita.v_light_col[vi], lc, 4u);
+            }
+            if (g_vita.v_light_amb[vi].param) {
+                float la[4] = { light->ambient[0], light->ambient[1], light->ambient[2], 1.0f };
+                vgxm_uniform_write_fast(vub, g_vita.v_light_amb[vi], la, 4u);
+            }
             if (g_vita.v_mat_cfg[vi].param) {
                 float mc[4] = { 0.0f, 0.0f, fog_start, fog_inv };
                 if (vi == VSH_TOON)       { mc[0] = mat->toon_steps;   mc[1] = mat->rim_strength; }
@@ -746,31 +904,88 @@ static void record_one_draw(VgxmDeferredContext *dctx,
         }
     }
 
-    void *fub = vgxm_dctx_reserve_fragment_uniforms(dctx);
-    if (fub) {
-        vgxm_uniform_write_fast(fub, g_vita.f_tint[fi], mat->tint, 4u);
-        if (g_vita.f_fog_col[fi].param) {
-            float fc[4] = { fog->color[0], fog->color[1], fog->color[2], 1.0f };
-            vgxm_uniform_write_fast(fub, g_vita.f_fog_col[fi], fc, 4u);
-        }
-        if (fi == FSH_SURFACE) {
-            bool recv = job->want_shadows && ((mat->flags & VSTAGE_MAT_FLAG_RECEIVE_SHADOW) != 0u);
-            float sc[4] = { recv ? shd_cfg->strength : 0.0f, shd_cfg->bias, 0.0f, 0.0f };
-            vgxm_uniform_write_fast(fub, g_vita.f_shd_cfg, sc, 4u);
-        } else if (fi == FSH_CUTOUT) {
-            float ac[4] = { (float)mat->alpha_ref / 255.0f, 0.0f, 0.0f, 0.0f };
-            vgxm_uniform_write_fast(fub, g_vita.f_alpha, ac, 4u);
+    /* Fragment uniform deduplication: reuse bound fragment uniform block when unchanged */
+    float ex0 = 0.0f, ex1 = 0.0f;
+    if (fi == FSH_SURFACE) {
+        bool recv = job->want_shadows && ((mat->flags & VSTAGE_MAT_FLAG_RECEIVE_SHADOW) != 0u);
+        ex0 = recv ? shd_cfg->strength : 0.0f;
+        ex1 = shd_cfg->bias;
+    } else if (fi == FSH_CUTOUT) {
+        ex0 = (float)mat->alpha_ref / 255.0f;
+    }
+
+    bool fub_same = fcache->valid && fcache->fi == fi &&
+                    fcache->tint[0] == mat->tint[0] && fcache->tint[1] == mat->tint[1] &&
+                    fcache->tint[2] == mat->tint[2] && fcache->tint[3] == mat->tint[3] &&
+                    fcache->extra0 == ex0 && fcache->extra1 == ex1 &&
+                    (!g_vita.f_fog_col[fi].param ||
+                     (fcache->fog_col[0] == fog->color[0] &&
+                      fcache->fog_col[1] == fog->color[1] &&
+                      fcache->fog_col[2] == fog->color[2]));
+
+    if (!fub_same) {
+        void *fub = vgxm_dctx_reserve_fragment_uniforms(dctx);
+        if (fub) {
+            vgxm_uniform_write_fast(fub, g_vita.f_tint[fi], mat->tint, 4u);
+            if (g_vita.f_fog_col[fi].param) {
+                float fc[4] = { fog->color[0], fog->color[1], fog->color[2], 1.0f };
+                vgxm_uniform_write_fast(fub, g_vita.f_fog_col[fi], fc, 4u);
+            }
+            if (fi == FSH_SURFACE) {
+                float sc[4] = { ex0, ex1, 0.0f, 0.0f };
+                vgxm_uniform_write_fast(fub, g_vita.f_shd_cfg, sc, 4u);
+            } else if (fi == FSH_CUTOUT) {
+                float ac[4] = { ex0, 0.0f, 0.0f, 0.0f };
+                vgxm_uniform_write_fast(fub, g_vita.f_alpha, ac, 4u);
+            }
+            fcache->fi         = fi;
+            fcache->tint[0]    = mat->tint[0];
+            fcache->tint[1]    = mat->tint[1];
+            fcache->tint[2]    = mat->tint[2];
+            fcache->tint[3]    = mat->tint[3];
+            fcache->fog_col[0] = fog->color[0];
+            fcache->fog_col[1] = fog->color[1];
+            fcache->fog_col[2] = fog->color[2];
+            fcache->extra0     = ex0;
+            fcache->extra1     = ex1;
+            fcache->valid      = true;
         }
     }
 
     VgxmPrimitive gprim = (prim == VSTAGE_PRIM_TRIANGLE_STRIP)
                         ? VGXM_PRIM_TRIANGLE_STRIP
                         : VGXM_PRIM_TRIANGLES;
-    vgxm_dctx_draw_indexed(dctx, gprim, VGXM_INDEX_U16, gpu_ib, idx_count);
+    vgxm_dctx_draw_indexed(dctx, gprim, VGXM_INDEX_U16, it->gpu_ib, it->idx_count);
     job->draws_submitted++;
     job->triangles += (prim == VSTAGE_PRIM_TRIANGLE_STRIP)
-                    ? ((idx_count >= 3u) ? (idx_count - 2u) : 0u)
-                    : (idx_count / 3u);
+                    ? ((it->idx_count >= 3u) ? (it->idx_count - 2u) : 0u)
+                    : (it->idx_count / 3u);
+}
+
+static void flush_draw_bucket(VgxmDeferredContext *dctx,
+                              DctxFragCache *fcache,
+                              uint32_t *io_count,
+                              const VstageMat44 *vp,
+                              const VstageMat44 *proj,
+                              const VstageMat44 *shadow_vp,
+                              const VstageShadowConfig *shd_cfg,
+                              const VstageLight *light,
+                              const VstageFog *fog,
+                              VstageVec3 cam_world,
+                              float alpha,
+                              float time_sec,
+                              VstageWorkerJob *job) {
+    uint32_t n = *io_count;
+    if (n == 0u) return;
+    if (n > 1u) {
+        sort_draw_keys(g_vita.sort_keys, n);
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        record_one_draw(dctx, fcache, &g_vita.sort_items[g_vita.sort_keys[i].idx],
+                        vp, proj, shadow_vp, shd_cfg, light, fog, cam_world,
+                        alpha, time_sec, job);
+    }
+    *io_count = 0u;
 }
 
 static void record_shadow_draw(VgxmDeferredContext *sdctx,
@@ -780,8 +995,8 @@ static void record_shadow_draw(VgxmDeferredContext *sdctx,
                                const void *gpu_vb,
                                const uint16_t *gpu_ib,
                                uint32_t idx_count,
-                               const VstageMat34 *model,
-                               const VstageMat44 *shadow_vp,
+                               const VstageMat44 *smvp,
+                               float alpha,
                                VstageWorkerJob *job) {
     VgxmPipeline *sp = g_vita.shadow_pipe[(uint32_t)layout];
     if (!sp) return;
@@ -792,8 +1007,12 @@ static void record_shadow_draw(VgxmDeferredContext *sdctx,
     vgxm_dctx_bind_vertex_stream(sdctx, 0u, gpu_vb);
     void *vub = vgxm_dctx_reserve_vertex_uniforms(sdctx);
     if (vub) {
-        VstageMat44 smvp = vstage_mat44_mul_mat34(shadow_vp, model);
-        vgxm_uniform_write_fast(vub, g_vita.v_mvp[VSH_SHADOW], &smvp.m[0][0], 16u);
+        uint32_t svi = (layout == VSTAGE_VTX_MOVING) ? VSH_SHADOW_MOVING : VSH_SHADOW;
+        vgxm_uniform_write_fast(vub, g_vita.v_mvp[svi], &smvp->m[0][0], 16u);
+        if (layout == VSTAGE_VTX_MOVING) {
+            float interp[4] = { (1.0f - alpha) / VSTAGE_MOVEMENT_SCALE, 0.0f, 0.0f, 0.0f };
+            vgxm_uniform_write_fast(vub, g_vita.v_shd_interp, interp, 4u);
+        }
     }
     VgxmPrimitive gprim = (prim == VSTAGE_PRIM_TRIANGLE_STRIP)
                         ? VGXM_PRIM_TRIANGLE_STRIP
@@ -819,10 +1038,12 @@ static void vita_worker_build_cmdlists(void *user_data, uint32_t worker_index) {
     vgxm_dctx_set_scissor(dctx, 0u, 0u, g_vita.width, g_vita.height);
 
     bool shadow_open = false;
+    float shadow_frustum[6][4];
     if (job->want_shadows) {
         if (vgxm_deferred_begin(sdctx) == VGXM_OK) {
             vgxm_dctx_set_viewport(sdctx, 0.0f, 0.0f, 512.0f, 512.0f, 0.0f, 1.0f);
             vgxm_dctx_set_scissor(sdctx, 0u, 0u, 512u, 512u);
+            vstage_frustum_from_mat44(&job->shadow_vp, shadow_frustum);
             shadow_open = true;
         }
     }
@@ -843,17 +1064,25 @@ static void vita_worker_build_cmdlists(void *user_data, uint32_t worker_index) {
     vstage_fog_defaults(&fog);
     float time_sec = 0.0f;
 
-    const VgxmPipeline *bound_pipe  = NULL;
+    DctxFragCache fcache;
+    memset(&fcache, 0, sizeof(fcache));
     const VgxmPipeline *bound_spipe = NULL;
+    uint32_t pending = 0u;
 
     for (uint32_t i = 0; i < slot->entry_count; ++i) {
         const VstageEntry *e = &slot->entries[i];
         switch (e->type) {
             case VSTAGE_ENT_VIEWPORT:
+                flush_draw_bucket(dctx, &fcache, &pending, &vp, &proj,
+                                  &job->shadow_vp, &job->shadow_cfg, &light, &fog,
+                                  cam_world, job->alpha, time_sec, job);
                 vgxm_dctx_set_viewport(dctx, (float)e->u.rect.x, (float)e->u.rect.y,
                                        (float)e->u.rect.w, (float)e->u.rect.h, 0.0f, 1.0f);
                 break;
             case VSTAGE_ENT_SCISSOR:
+                flush_draw_bucket(dctx, &fcache, &pending, &vp, &proj,
+                                  &job->shadow_vp, &job->shadow_cfg, &light, &fog,
+                                  cam_world, job->alpha, time_sec, job);
                 vgxm_dctx_set_scissor(dctx,
                     (uint32_t)(e->u.rect.x < 0 ? 0 : e->u.rect.x),
                     (uint32_t)(e->u.rect.y < 0 ? 0 : e->u.rect.y),
@@ -868,6 +1097,9 @@ static void vita_worker_build_cmdlists(void *user_data, uint32_t worker_index) {
                 time_sec = e->u.time.seconds;
                 break;
             case VSTAGE_ENT_CAMERA:
+                flush_draw_bucket(dctx, &fcache, &pending, &vp, &proj,
+                                  &job->shadow_vp, &job->shadow_cfg, &light, &fog,
+                                  cam_world, job->alpha, time_sec, job);
                 proj = e->u.camera.proj;
                 view = e->u.camera.has_before
                      ? vstage_mat34_lerp_safe(&e->u.camera.view_before, &e->u.camera.view_now, job->alpha)
@@ -877,52 +1109,102 @@ static void vita_worker_build_cmdlists(void *user_data, uint32_t worker_index) {
                 vstage_frustum_from_mat44(&vp, frustum);
                 break;
             case VSTAGE_ENT_LIGHT:
+                flush_draw_bucket(dctx, &fcache, &pending, &vp, &proj,
+                                  &job->shadow_vp, &job->shadow_cfg, &light, &fog,
+                                  cam_world, job->alpha, time_sec, job);
                 light = e->u.light.light;
                 break;
             case VSTAGE_ENT_FOG:
+                flush_draw_bucket(dctx, &fcache, &pending, &vp, &proj,
+                                  &job->shadow_vp, &job->shadow_cfg, &light, &fog,
+                                  cam_world, job->alpha, time_sec, job);
                 fog = e->u.fog.fog;
                 break;
             case VSTAGE_ENT_DRAW: {
-                size_t stride = vstage_vertex_stride(e->u.draw.layout);
-                size_t vbytes = stride * (size_t)e->u.draw.vertex_count;
-                void *gpu_vb = vgxm_dctx_alloc_transient(dctx, vbytes, 16u);
-                if (!gpu_vb) break;
-                memcpy(gpu_vb, e->u.draw.vertices, vbytes);
+                const bool eye_space = (e->u.draw.pose_flags & VSTAGE_POSE_FLAG_EYE_SPACE) != 0u;
+                const bool casts_shd = shadow_open && ((e->u.draw.mat.flags & VSTAGE_MAT_FLAG_CAST_SHADOW) != 0u);
+                const bool use_bounds = e->u.draw.has_bounds && !eye_space;
 
+                /* Lazily upload transient VBO/IBO only after at least one pose survives culling */
+                void *gpu_vb = NULL;
+                const uint16_t *gpu_ib = NULL;
                 uint32_t idx_count = e->u.draw.indices ? e->u.draw.index_count : e->u.draw.vertex_count;
-                uint16_t *gpu_ib = (uint16_t *)vgxm_dctx_alloc_transient(dctx, sizeof(uint16_t) * (size_t)idx_count, 4u);
-                if (!gpu_ib) break;
-                if (e->u.draw.indices) {
-                    memcpy(gpu_ib, e->u.draw.indices, sizeof(uint16_t) * (size_t)idx_count);
-                } else {
-                    for (uint32_t k = 0; k < idx_count; ++k) gpu_ib[k] = (uint16_t)k;
-                }
 
                 for (uint16_t p = 0; p < e->u.draw.pose_count; ++p) {
                     const VstageMat34 *mb = e->u.draw.pose_before ? &e->u.draw.pose_before[p] : NULL;
                     VstageMat34 model = vstage_mat34_lerp_safe(mb, &e->u.draw.pose_now[p], job->alpha);
 
-                    if (shadow_open && (e->u.draw.mat.flags & VSTAGE_MAT_FLAG_CAST_SHADOW)) {
-                        record_shadow_draw(sdctx, &bound_spipe, e->u.draw.layout, e->u.draw.prim,
-                                           gpu_vb, gpu_ib, idx_count, &model, &job->shadow_vp, job);
-                    }
-
-                    if (e->u.draw.has_bounds && !(e->u.draw.pose_flags & VSTAGE_POSE_FLAG_EYE_SPACE)) {
+                    bool vis_main = true;
+                    bool vis_shd  = casts_shd;
+                    if (use_bounds) {
                         float wx, wy, wz;
                         vstage_mat34_transform_point(&model,
                             e->u.draw.bounds.cx, e->u.draw.bounds.cy, e->u.draw.bounds.cz,
                             &wx, &wy, &wz);
                         float wr = e->u.draw.bounds.radius * vstage_mat34_max_scale(&model);
-                        if (!vstage_frustum_test_sphere((const float (*)[4])frustum, wx, wy, wz, wr)) {
-                            job->draws_culled++;
-                            continue;
+                        vis_main = vstage_frustum_test_sphere((const float (*)[4])frustum, wx, wy, wz, wr);
+                        if (vis_shd) {
+                            vis_shd = vstage_frustum_test_sphere((const float (*)[4])shadow_frustum, wx, wy, wz, wr);
                         }
                     }
 
-                    record_one_draw(dctx, &bound_pipe, &e->u.draw.mat, e->u.draw.layout, e->u.draw.prim,
-                                    gpu_vb, gpu_ib, idx_count, &model, &view, &proj,
-                                    &job->shadow_vp, &job->shadow_cfg, &light, &fog,
-                                    cam_world, job->alpha, time_sec, e->u.draw.pose_flags, job);
+                    if (!vis_main) job->draws_culled++;
+                    if (!vis_main && !vis_shd) continue;
+
+                    if (!gpu_vb) {
+                        size_t stride = vstage_vertex_stride(e->u.draw.layout);
+                        size_t vbytes = stride * (size_t)e->u.draw.vertex_count;
+                        gpu_vb = vgxm_dctx_alloc_transient(dctx, vbytes, 16u);
+                        if (!gpu_vb) break;
+                        memcpy(gpu_vb, e->u.draw.vertices, vbytes);
+
+                        if (e->u.draw.indices) {
+                            uint16_t *ib_tmp = (uint16_t *)vgxm_dctx_alloc_transient(dctx, sizeof(uint16_t) * (size_t)idx_count, 4u);
+                            if (!ib_tmp) break;
+                            memcpy(ib_tmp, e->u.draw.indices, sizeof(uint16_t) * (size_t)idx_count);
+                            gpu_ib = ib_tmp;
+                        } else if (g_vita.seq_ibo && idx_count <= VSTAGE_SEQ_IBO_VERTS) {
+                            gpu_ib = (const uint16_t *)vgxm_buffer_ptr(g_vita.seq_ibo);
+                        } else {
+                            uint16_t *ib_tmp = (uint16_t *)vgxm_dctx_alloc_transient(dctx, sizeof(uint16_t) * (size_t)idx_count, 4u);
+                            if (!ib_tmp) break;
+                            for (uint32_t k = 0; k < idx_count; ++k) ib_tmp[k] = (uint16_t)k;
+                            gpu_ib = ib_tmp;
+                        }
+                    }
+
+                    VstageMat44 smvp;
+                    bool has_smvp = false;
+                    if (vis_shd) {
+                        smvp = vstage_mat44_mul_mat34(&job->shadow_vp, &model);
+                        has_smvp = true;
+                        record_shadow_draw(sdctx, &bound_spipe, e->u.draw.layout, e->u.draw.prim,
+                                           gpu_vb, gpu_ib, idx_count, &smvp, job->alpha, job);
+                    }
+
+                    if (vis_main) {
+                        if (pending >= VSTAGE_MAX_SORT_ITEMS) {
+                            flush_draw_bucket(dctx, &fcache, &pending, &vp, &proj,
+                                              &job->shadow_vp, &job->shadow_cfg, &light, &fog,
+                                              cam_world, job->alpha, time_sec, job);
+                        }
+                        VstageDrawItem *it = &g_vita.sort_items[pending];
+                        it->mat        = &e->u.draw.mat;
+                        it->gpu_vb     = gpu_vb;
+                        it->gpu_ib     = gpu_ib;
+                        it->idx_count  = idx_count;
+                        it->model      = model;
+                        if (has_smvp) it->smvp = smvp;
+                        it->layout     = (uint8_t)e->u.draw.layout;
+                        it->prim       = (uint8_t)e->u.draw.prim;
+                        it->pose_flags = e->u.draw.pose_flags;
+                        it->has_smvp   = has_smvp ? 1u : 0u;
+
+                        g_vita.sort_keys[pending].key = make_draw_sort_key(
+                            &e->u.draw.mat, e->u.draw.layout, gpu_vb, pending);
+                        g_vita.sort_keys[pending].idx = pending;
+                        pending++;
+                    }
                 }
                 break;
             }
@@ -931,11 +1213,16 @@ static void vita_worker_build_cmdlists(void *user_data, uint32_t worker_index) {
                 if (!m || !m->gpu_vbo || !m->gpu_ibo) break;
                 const void *gpu_vb = vgxm_buffer_ptr((const VgxmBuffer *)m->gpu_vbo);
                 const uint16_t *gpu_ib_base = (const uint16_t *)vgxm_buffer_ptr((const VgxmBuffer *)m->gpu_ibo);
+                const bool eye_space = (e->u.mesh.pose_flags & VSTAGE_POSE_FLAG_EYE_SPACE) != 0u;
 
                 for (uint16_t p = 0; p < e->u.mesh.pose_count; ++p) {
                     const VstageMat34 *mb = e->u.mesh.pose_before ? &e->u.mesh.pose_before[p] : NULL;
                     VstageMat34 model = vstage_mat34_lerp_safe(mb, &e->u.mesh.pose_now[p], job->alpha);
-                    float max_sc = vstage_mat34_max_scale(&model);
+                    float max_sc = eye_space ? 1.0f : vstage_mat34_max_scale(&model);
+
+                    /* Pose-level shadow VP computed at most once across all submeshes */
+                    VstageMat44 pose_smvp;
+                    bool has_pose_smvp = false;
 
                     for (uint32_t s = 0; s < m->submesh_count; ++s) {
                         const VstageMeshSubmesh *sm = &m->submeshes[s];
@@ -944,31 +1231,64 @@ static void vita_worker_build_cmdlists(void *user_data, uint32_t worker_index) {
                         const VstageMaterial *mat = &e->u.mesh.materials[ms];
                         const uint16_t *gpu_ib = gpu_ib_base + sm->index_start;
 
-                        if (shadow_open && (mat->flags & VSTAGE_MAT_FLAG_CAST_SHADOW)) {
-                            record_shadow_draw(sdctx, &bound_spipe, VSTAGE_VTX_LIT, VSTAGE_PRIM_TRIANGLES,
-                                               gpu_vb, gpu_ib, sm->index_count, &model, &job->shadow_vp, job);
-                        }
-
-                        if (!(e->u.mesh.pose_flags & VSTAGE_POSE_FLAG_EYE_SPACE)) {
+                        bool vis_main = true;
+                        bool vis_shd  = shadow_open && ((mat->flags & VSTAGE_MAT_FLAG_CAST_SHADOW) != 0u);
+                        if (!eye_space) {
                             float wx, wy, wz;
                             vstage_mat34_transform_point(&model, sm->bounds_cx, sm->bounds_cy, sm->bounds_cz,
                                                          &wx, &wy, &wz);
-                            if (!vstage_frustum_test_sphere((const float (*)[4])frustum, wx, wy, wz, sm->bounds_radius * max_sc)) {
-                                job->draws_culled++;
-                                continue;
+                            float wr = sm->bounds_radius * max_sc;
+                            vis_main = vstage_frustum_test_sphere((const float (*)[4])frustum, wx, wy, wz, wr);
+                            if (vis_shd) {
+                                vis_shd = vstage_frustum_test_sphere((const float (*)[4])shadow_frustum, wx, wy, wz, wr);
                             }
                         }
 
-                        record_one_draw(dctx, &bound_pipe, mat, VSTAGE_VTX_LIT, VSTAGE_PRIM_TRIANGLES,
-                                        gpu_vb, gpu_ib, sm->index_count, &model, &view, &proj,
-                                        &job->shadow_vp, &job->shadow_cfg, &light, &fog,
-                                        cam_world, job->alpha, time_sec, e->u.mesh.pose_flags, job);
+                        if (vis_shd) {
+                            if (!has_pose_smvp) {
+                                pose_smvp = vstage_mat44_mul_mat34(&job->shadow_vp, &model);
+                                has_pose_smvp = true;
+                            }
+                            record_shadow_draw(sdctx, &bound_spipe, VSTAGE_VTX_LIT, VSTAGE_PRIM_TRIANGLES,
+                                               gpu_vb, gpu_ib, sm->index_count, &pose_smvp, job->alpha, job);
+                        }
+
+                        if (!vis_main) {
+                            job->draws_culled++;
+                            continue;
+                        }
+
+                        if (pending >= VSTAGE_MAX_SORT_ITEMS) {
+                            flush_draw_bucket(dctx, &fcache, &pending, &vp, &proj,
+                                              &job->shadow_vp, &job->shadow_cfg, &light, &fog,
+                                              cam_world, job->alpha, time_sec, job);
+                        }
+                        VstageDrawItem *it = &g_vita.sort_items[pending];
+                        it->mat        = mat;
+                        it->gpu_vb     = gpu_vb;
+                        it->gpu_ib     = gpu_ib;
+                        it->idx_count  = sm->index_count;
+                        it->model      = model;
+                        if (has_pose_smvp) it->smvp = pose_smvp;
+                        it->layout     = (uint8_t)VSTAGE_VTX_LIT;
+                        it->prim       = (uint8_t)VSTAGE_PRIM_TRIANGLES;
+                        it->pose_flags = e->u.mesh.pose_flags;
+                        it->has_smvp   = has_pose_smvp ? 1u : 0u;
+
+                        g_vita.sort_keys[pending].key = make_draw_sort_key(
+                            mat, VSTAGE_VTX_LIT, gpu_vb, pending);
+                        g_vita.sort_keys[pending].idx = pending;
+                        pending++;
                     }
                 }
                 break;
             }
         }
     }
+
+    flush_draw_bucket(dctx, &fcache, &pending, &vp, &proj,
+                      &job->shadow_vp, &job->shadow_cfg, &light, &fog,
+                      cam_world, job->alpha, time_sec, job);
 
     if (vgxm_deferred_end(dctx, &job->main_cl) != VGXM_OK) {
         job->result = VSTAGE_ERR_BACKEND;
@@ -1029,13 +1349,18 @@ static void run_fs_blur(VgxmTarget *src, VgxmTarget *tmp, VgxmTarget *dst) {
 
 static void execute_post_chain(const VstagePostParams *pp) {
     uint32_t qw = 0u, qh = 0u;
-    vgxm_target_size(g_vita.bloom_a, &qw, &qh);
+    quarter_dims(&qw, &qh);
     VgxmClear no_clear;
     memset(&no_clear, 0, sizeof(no_clear));
 
     const VgxmTexture *scene_tex = vgxm_target_texture(g_vita.scene_target);
+    const VgxmTexture *depth_tex = g_vita.scene_has_depth_sampleable
+                                 ? vgxm_target_depth_texture(g_vita.scene_target)
+                                 : g_vita.white_tex;
+    if (!depth_tex) depth_tex = g_vita.white_tex;
+
     const VgxmTexture *bloom_tex = g_vita.black_tex;
-    if (pp->bloom_enabled) {
+    if (pp->bloom_enabled && g_vita.bloom_a && g_vita.post_scratch) {
         if (vgxm_begin_pass(g_vita.bloom_a, &no_clear) == VGXM_OK) {
             vgxm_set_viewport(0.0f, 0.0f, (float)qw, (float)qh, 0.0f, 1.0f);
             vgxm_set_scissor(0u, 0u, qw, qh);
@@ -1050,24 +1375,24 @@ static void execute_post_chain(const VstagePostParams *pp) {
             vgxm_draw(VGXM_PRIM_TRIANGLE_STRIP, 0u, 4u);
             vgxm_end_pass();
         }
-        run_fs_blur(g_vita.bloom_a, g_vita.bloom_b, g_vita.bloom_a);
+        run_fs_blur(g_vita.bloom_a, g_vita.post_scratch, g_vita.bloom_a);
         bloom_tex = vgxm_target_texture(g_vita.bloom_a);
     }
 
     const VgxmTexture *dof_tex = scene_tex;
-    if (pp->dof_enabled) {
-        run_fs_blur(g_vita.scene_target, g_vita.dof_a, g_vita.dof_b);
+    if (pp->dof_enabled && g_vita.post_scratch && g_vita.dof_b) {
+        run_fs_blur(g_vita.scene_target, g_vita.post_scratch, g_vita.dof_b);
         dof_tex = vgxm_target_texture(g_vita.dof_b);
     }
 
     const VgxmTexture *ao_tex = g_vita.white_tex;
-    if (pp->ao_enabled) {
+    if (pp->ao_enabled && g_vita.ao_target && g_vita.scene_has_depth_sampleable) {
         if (vgxm_begin_pass(g_vita.ao_target, &no_clear) == VGXM_OK) {
             vgxm_set_viewport(0.0f, 0.0f, (float)qw, (float)qh, 0.0f, 1.0f);
             vgxm_set_scissor(0u, 0u, qw, qh);
             vgxm_bind_pipeline(g_vita.pipe_ao);
             vgxm_bind_vertex_stream(0u, vgxm_buffer_ptr(g_vita.fs_quad_vb));
-            vgxm_bind_texture(0u, vgxm_target_depth_texture(g_vita.scene_target));
+            vgxm_bind_texture(0u, depth_tex);
             void *fub = vgxm_reserve_fragment_uniforms();
             if (fub) {
                 float ac[4] = {
@@ -1090,11 +1415,11 @@ static void execute_post_chain(const VstagePostParams *pp) {
         vgxm_set_scissor(0u, 0u, g_vita.width, g_vita.height);
         vgxm_bind_pipeline(g_vita.pipe_composite);
         vgxm_bind_vertex_stream(0u, vgxm_buffer_ptr(g_vita.fs_quad_vb));
-        vgxm_bind_texture(0u, vgxm_target_texture(g_vita.scene_target));
+        vgxm_bind_texture(0u, scene_tex);
         vgxm_bind_texture(1u, bloom_tex);
         vgxm_bind_texture(2u, ao_tex);
         vgxm_bind_texture(3u, dof_tex);
-        vgxm_bind_texture(4u, vgxm_target_depth_texture(g_vita.scene_target));
+        vgxm_bind_texture(4u, depth_tex);
         void *fub = vgxm_reserve_fragment_uniforms();
         if (fub) {
             float pa[4] = {
@@ -1167,43 +1492,56 @@ VstageResult vstage_backend_submit_step(const VstageStepSlot *slot,
         }
     }
 
+    const bool want_shadows = shd.enabled && has_caster && ensure_shadow_target();
+    const bool do_post      = post_is_active(&post) && ensure_post_targets(&post);
+
     VstageWorkerJob job;
     memset(&job, 0, sizeof(job));
     job.slot         = slot;
     job.alpha        = alpha;
     job.shadow_cfg   = shd;
-    job.want_shadows = shd.enabled && has_caster && g_vita.post_targets_ready;
-    job.shadow_vp    = job.want_shadows ? vstage_shadow_calc_vp(&shd) : vstage_mat44_identity();
+    job.want_shadows = want_shadows;
+    job.shadow_vp    = want_shadows ? vstage_shadow_calc_vp(&shd) : vstage_mat44_identity();
     job.result       = VSTAGE_ERR_BACKEND;
 
+    /* Overlap Core-1 deferred command list building with Core-0 vgxm_begin_frame() */
+    VcoreCounter cnt = {0};
+    bool async_kicked = false;
     if (g_vita.enable_worker && vcore_jobs_worker_count() > 0u) {
-        VcoreCounter cnt = {0};
         if (vcore_jobs_submit(VCORE_LANE_COMPUTE, vita_worker_build_cmdlists, &job, &cnt) == VCORE_OK) {
-            vcore_jobs_wait(&cnt);
-        } else {
-            vita_worker_build_cmdlists(&job, 0u);
+            async_kicked = true;
         }
+    }
+
+    VgxmResult fr = vgxm_begin_frame();
+
+    if (async_kicked) {
+        vcore_jobs_wait(&cnt);
     } else {
         vita_worker_build_cmdlists(&job, 0u);
     }
 
-    if (job.result != VSTAGE_OK) return job.result;
-    if (vgxm_begin_frame() != VGXM_OK) return VSTAGE_ERR_BACKEND;
+    if (fr != VGXM_OK) return VSTAGE_ERR_BACKEND;
+    if (job.result != VSTAGE_OK) {
+        (void)vgxm_end_frame();
+        return job.result;
+    }
 
-    /* Pass 1 (Pre-Main): Depth-only Shadow Atlas */
+    /* Pass 1 (Pre-Main): Depth-only Shadow Atlas (always clear when shadows active to avoid stale depth) */
     if (job.want_shadows && job.shadow_cl.valid) {
         VgxmClear sclear;
         memset(&sclear, 0, sizeof(sclear));
         sclear.clear_depth = true;
         sclear.depth       = 1.0f;
         if (vgxm_begin_pass(g_vita.shadow_target, &sclear) == VGXM_OK) {
-            (void)vgxm_execute_command_list(&job.shadow_cl);
+            if (job.shadow_draws > 0u) {
+                (void)vgxm_execute_command_list(&job.shadow_cl);
+            }
             (void)vgxm_end_pass();
         }
     }
 
     /* Pass 2 (Main Scene): Direct to swapchain if no post-FX, else into scene_target */
-    bool do_post = post_is_active(&post) && g_vita.post_targets_ready;
     VgxmTarget *main_dst = do_post ? g_vita.scene_target : NULL;
     if (vgxm_begin_pass(main_dst, &clear) != VGXM_OK) {
         (void)vgxm_end_frame();
@@ -1214,7 +1552,7 @@ VstageResult vstage_backend_submit_step(const VstageStepSlot *slot,
     }
     (void)vgxm_end_pass();
 
-    /* Pass 3 (Post-Main TBDR Chain): 2D downscale -> bloom/AO/DoF -> single composite */
+    /* Pass 3 (Post-Main TBDR Chain): RGB565 bloom/DoF + AO -> single composite */
     if (do_post) {
         execute_post_chain(&post);
     }

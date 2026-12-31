@@ -3,11 +3,12 @@
 """Compile VitaStage built-in Cg shaders via VitaBake, audit them, and emit an embedded C header."""
 
 from pathlib import Path
+import os
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent
-VITABAKE = Path(r"K:\VitaBake\tools\vitabake.py")
+VITABAKE = Path(os.environ.get("VITABAKE_PY", str(ROOT.parent.parent / "VitaBake" / "tools" / "vitabake.py")))
 GXB_OUT = ROOT / "vitastage_shaders.vgxb"
 HDR_OUT = ROOT / "vstage_shader_bank_data.h"
 GXP_DIR = ROOT / "compiled"

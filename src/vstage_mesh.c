@@ -18,16 +18,18 @@ VstageMesh *vstage_mesh_create_mem(const void *vmsh_bytes, size_t size_bytes) {
     if (hdr.vertex_count == 0u || hdr.index_count == 0u || hdr.submesh_count == 0u) {
         return NULL;
     }
-
-    size_t sub_bytes = (size_t)hdr.submesh_count * sizeof(VstageMeshSubmesh);
-    size_t v_bytes   = (size_t)hdr.vertex_count * sizeof(VstageLitVertex);
-    size_t i_bytes   = (size_t)hdr.index_count * sizeof(uint16_t);
-
-    if (sizeof(VstageMeshHeader) + sub_bytes > size_bytes ||
-        hdr.vertex_offset > size_bytes || v_bytes > size_bytes - hdr.vertex_offset ||
-        hdr.index_offset  > size_bytes || i_bytes > size_bytes - hdr.index_offset) {
+    if ((hdr.vertex_offset & 3u) != 0u || (hdr.index_offset & 1u) != 0u) {
         return NULL;
     }
+    if ((size_t)hdr.submesh_count > (size_bytes - sizeof(VstageMeshHeader)) / sizeof(VstageMeshSubmesh) ||
+        hdr.vertex_offset > size_bytes ||
+        (size_t)hdr.vertex_count  > (size_bytes - hdr.vertex_offset) / sizeof(VstageLitVertex) ||
+        hdr.index_offset  > size_bytes ||
+        (size_t)hdr.index_count   > (size_bytes - hdr.index_offset) / sizeof(uint16_t)) {
+        return NULL;
+    }
+
+    size_t sub_bytes = (size_t)hdr.submesh_count * sizeof(VstageMeshSubmesh);
 
     VstageMesh *m = (VstageMesh *)calloc(1u, sizeof(VstageMesh));
     if (!m) return NULL;
@@ -41,6 +43,16 @@ VstageMesh *vstage_mesh_create_mem(const void *vmsh_bytes, size_t size_bytes) {
     const uint8_t *base = (const uint8_t *)vmsh_bytes;
     memcpy(m->submeshes, base + sizeof(VstageMeshHeader), sub_bytes);
 
+    for (uint32_t s = 0u; s < hdr.submesh_count; ++s) {
+        const VstageMeshSubmesh *sm = &m->submeshes[s];
+        if (sm->index_start > hdr.index_count ||
+            sm->index_count > hdr.index_count - sm->index_start) {
+            free(m->submeshes);
+            free(m);
+            return NULL;
+        }
+    }
+
     m->vertex_count  = hdr.vertex_count;
     m->index_count   = hdr.index_count;
     m->submesh_count = hdr.submesh_count;
@@ -51,6 +63,14 @@ VstageMesh *vstage_mesh_create_mem(const void *vmsh_bytes, size_t size_bytes) {
 
     const VstageLitVertex *verts = (const VstageLitVertex *)(base + hdr.vertex_offset);
     const uint16_t *indices      = (const uint16_t *)(base + hdr.index_offset);
+
+    for (uint32_t i = 0u; i < hdr.index_count; ++i) {
+        if ((uint32_t)indices[i] >= hdr.vertex_count) {
+            free(m->submeshes);
+            free(m);
+            return NULL;
+        }
+    }
 
     if (vstage_backend_mesh_upload(m, verts, hdr.vertex_count, indices, hdr.index_count) != VSTAGE_OK) {
         free(m->submeshes);

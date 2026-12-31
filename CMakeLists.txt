@@ -9,7 +9,7 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE AND DEFINED ENV{VITASDK} AND NOT VITASTAGE_H
     set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "VitaSDK toolchain")
 endif()
 
-project(VitaStage VERSION 1.0.0 LANGUAGES C CXX)
+project(VitaStage VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -131,6 +131,7 @@ if(VITASTAGE_BUILD_EXAMPLES)
     add_subdirectory(examples/02_cube)
     add_subdirectory(examples/03_materials)
     add_subdirectory(examples/04_effects)
+    add_subdirectory(examples/05_stress)
 endif()
 
 if(VITASTAGE_BUILD_TESTS AND NOT VITA)
@@ -146,4 +147,8 @@ if(VITASTAGE_BUILD_TESTS AND NOT VITA)
     add_executable(test_vitastage_phase23 tests/test_vitastage_phase23.c)
     target_link_libraries(test_vitastage_phase23 PRIVATE VitaStage)
     add_test(NAME test_vitastage_phase23 COMMAND test_vitastage_phase23)
+
+    add_executable(test_vitastage_hardening tests/test_vitastage_hardening.c)
+    target_link_libraries(test_vitastage_hardening PRIVATE VitaStage)
+    add_test(NAME test_vitastage_hardening COMMAND test_vitastage_hardening)
 endif()
